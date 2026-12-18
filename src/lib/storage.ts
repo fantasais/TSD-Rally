@@ -1,40 +1,52 @@
 // src/lib/storage.ts
 /** 
  * Storage Layer for TSD Rally
- * CRITICAL FIX: Ensures Session State and Setup State are completely isolated.
- * Finding #2 Fix: "Setup can erase an active run."
- * Solution: We use a unique sessionId for the active run to prevent accidental overwrites.
+ * CRITICAL FIX: Separates Session State from Setup Data
+ * - SESSION_KEY: Active session state (history, logs, odo)
+ * - SETUP_KEY: Speed chart/setup data (safe to edit)
  */
 
-// Keys - Explicitly separated names prevent key collisions during app edits
 export const SESSION_KEY = 'tsd:session:v02' 
-export const SETUP_KEY = 'tsd:setup:v01'       // Safe for edits
-export const TC_LOGS_KEY = 'tsd:tc-logs:v01'  // Historical data only
+export const SETUP_KEY = 'tsd:setup:v01'       
+export const TC_LOGS_KEY = 'tsd:tc-logs:v01'    
+export const HISTORY_WINDOW_MS = 15 * 60 * 1000
 
-const MAX_EVENTS = 500
+// Critical for preventing "Setup erasing active run"
+export async function getSessionId(): Promise<string | null> {
+  try {
+    const idKey = 'tsd:sessionId:v01'
+    const rawId = localStorage.getItem(idKey)
+    return rawId ? JSON.parse(rawId) : null
+  } catch {
+    return null
+  }
+}
+
+export async function setSessionId(id: string): Promise<void> {
+  localStorage.setItem('tsd:sessionId:v01', JSON.stringify(id))
+}
 
 /**
- * Saves an entire session object (history, logs, odo state).
- * Does not touch Setup or Chart data.
+ * Saves entire session object (history, logs, odo state).
+ * Does NOT touch Setup or Chart data.
  */
 export async function saveSession(sessionData: any): Promise<void> {
   try {
-    const currentSessionId = await getSessionId()
-    if (!currentSessionId) return // Session ended or null
+    const sessionId = await getSessionId()
+    if (!sessionId) return
     
     localStorage.setItem(SESSION_KEY, JSON.stringify({
       ...sessionData,
-      sessionId: currentSessionId,
-      updatedAt: Date.now() // Timestamp ensures latest data is read
+      sessionId: sessionId,
+      updatedAt: Date.now()
     }))
   } catch (error) {
-    // Fail silently to prevent app crash, but log for debugging if needed
     console.error('TSD Storage Error:', error)
   }
 }
 
 /**
- * Loads the active session object from storage.
+ * Loads active session object from storage.
  */
 export async function loadSession(): Promise<any | null> {
   try {
@@ -49,54 +61,45 @@ export async function loadSession(): Promise<any | null> {
   }
 }
 
-/**
- * Saves/Retrieves the current active session ID.
- * Used to prevent overwriting when editing Setup later.
- */
-export async function getSessionId(): Promise<string | null> {
-  try {
-    // Check if a "current" session ID exists (stored in a separate key for quick access)
-    const idKey = 'tsd:sessionId:v01'
-    const rawId = localStorage.getItem(idKey)
-    return rawId ? JSON.parse(rawId) : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * Saves/Retrieves the current active session ID.
- */
-export async function setSessionId(id: string): Promise<void> {
-  localStorage.setItem('tsd:sessionId:v01', JSON.stringify(id))
-}
-
-// Helper for raw GPS history (separate from Session Data to prevent conflicts)
+// Helper for raw GPS history
 export const HISTORY_KEY = 'tsd:gps-history:v01' 
 
+/**
+ * Loads raw GPS history safely
+ */
 export function loadJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key)
     return raw ? (JSON.parse(raw) as T) : fallback
   } catch {
-    // Fallback to empty/default values
     return fallback
   }
 }
 
+/**
+ * Saves raw GPS history safely
+ */
 export function saveJson<T>(key: string, value: T): void {
   try {
     localStorage.setItem(key, JSON.stringify(value))
   } catch {
-    // Local persistence is helpful but not allowed to break the rally screen.
+    // Silent failure on localStorage errors
   }
 }
 
-// Event Log Helper (Reusing existing logic but ensuring safety)
-export function appendRallyEvent(events: RallyEventLog[] | undefined, event: RallyEventLog): RallyEventLog[] {
-  const next = [...(events ?? []), event]
-  return next.length > MAX_EVENTS ? next.slice(next.length - MAX_EVENTS) : next
+// Event Log Helper
+export type RallyEventLog = {
+  id: string
+  atMs: number
+  type: 'session-armed' | 'session-started' | 'session-ended' | 
+         'odo-adjusted' | 'tc-captured' | 'sftc-captured' | 'gps-stationary-on' | 'gps-stationary-off'
+  message: string
+  odoKm?: number | null
 }
 
-// Import from ../types if needed, otherwise assume types are available elsewhere
-import type { RallyEventLog } from '../types'
+const MAX_EVENT_LOGS = 500
+
+export function appendRallyEvent(events: RallyEventLog[] | undefined, event: RallyEventLog): RallyEventLog[] {
+  const next = [...(events ?? []), event]
+  return next.length > MAX_EVENT_LOGS ? next.slice(next.length - MAX_EVENT_LOGS) : next
+}
