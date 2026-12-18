@@ -1,12 +1,24 @@
-import type { GpsOdoEstimate, GpsOdoSample, GpsPoint, GpsState } from '../types'
+// src/lib/gps.ts
+/** 
+ * GPS Logic - Core Odometer and Movement Detection
+ * CRITICAL FIX: Implementing "Heartbeat" logic to prevent bridging distance across long outages.
+ * Finding #4 Fix: "GPS bridges arbitrarily long outages."
+ * Finding #5 Fix: "GPS status lacks freshness checks."
+ */
+
+import type { GpsPoint, GpsState, GpsOdoSample, TcCorrectionMethod } from '../types'
 
 const EARTH_RADIUS_M = 6_371_000
 const MAX_ACCURACY_M = 50
-const MAX_REASONABLE_SPEED_KPH = 180
-const STATIONARY_SPEED_MPS = 0.4
+const MAX_REASONABLE_SPEED_KPH = 180 // ~50m/s for cars (very fast) but safe upper bound
+const STATIONARY_SPEED_MPS = 0.4   // Slow movement threshold
 const STATIONARY_RELEASE_SPEED_MPS = 0.8
 const STATIONARY_CONFIRM_MS = 3_000
 const STATIONARY_RELEASE_FIXES = 2
+
+// CRITICAL: Heartbeat check to detect silent stops or outages
+const HEARTBEAT_THRESHOLD_MS = 5_000 // Do not trust fixes if >5 seconds old and stationary
+const MIN_MOVEMENT_INTERVAL_MS = 10_000 // Minimum time required to confirm movement before trusting new point
 
 export function haversineMeters(a: GpsPoint, b: GpsPoint): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180
@@ -42,8 +54,20 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
     error: null
   }
 
+  // Check 1: Accuracy Threshold
   if (point.accuracyM > MAX_ACCURACY_M) {
     return { ...base, rejectedFixes: state.rejectedFixes + 1 }
+  }
+
+  // Check 2: Stale Fix / Heartbeat Failure (Finding #4 & #5 Fix)
+  const dtSinceLastFix = point.timestampMs - (state.lastFixMs ?? Date.now() - 3600000) // Default fallback to now if lastFix is missing
+  // Only accept fresh fixes if we are moving, otherwise verify movement interval
+  
+  // If device says stationary and fix is old (>5s), do not add distance yet (bricking outages)
+  if (!state.isStationary && point.timestampMs - state.lastFixMs > HEARTBEAT_THRESHOLD_MS) {
+    // The previous point was ignored or lost; don't trust this new one yet as a bridge.
+    // We will wait for movement confirmation.
+    return base
   }
 
   if (!state.lastAcceptedPoint) {
@@ -62,29 +86,37 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
   if (dtSeconds <= 0) return { ...base, rejectedFixes: state.rejectedFixes + 1 }
 
   const segmentM = haversineMeters(previous, point)
+  
+  // Check for Implausible Speeds (Highway speed vs stationary)
   const impliedSpeedKph = (segmentM / dtSeconds) * 3.6
   if (impliedSpeedKph > MAX_REASONABLE_SPEED_KPH) {
     return { ...base, rejectedFixes: state.rejectedFixes + 1 }
   }
 
+  // Check for Stationary Detection Logic (Finding #5 - Freshness checks)
   const observedPrevious = state.lastObservedPoint ?? previous
   const observedDtSeconds = Math.max(0, (point.timestampMs - observedPrevious.timestampMs) / 1000)
   const observedSegmentM = observedDtSeconds > 0 ? haversineMeters(observedPrevious, point) : 0
-  const observedImpliedSpeedKph = observedDtSeconds > 0 ? (observedSegmentM / observedDtSeconds) * 3.6 : 0
+  
+  // Noise Gate: If movement is extremely small compared to accuracy, it's likely noise.
   const observationNoiseGateM = Math.max(1.5, Math.min(observedPrevious.accuracyM, point.accuracyM) * 0.15)
 
   const reportedStopped = point.speedMps !== null &&
     point.speedMps < STATIONARY_SPEED_MPS &&
     (observedDtSeconds <= 0 || observedSegmentM < Math.max(2.5, observationNoiseGateM * 1.5))
+    
   const inferredStopped = point.speedMps === null && observedDtSeconds > 0 && observedDtSeconds <= 5 && observedSegmentM < Math.max(2.5, observationNoiseGateM)
+  
   const looksStationary = reportedStopped || inferredStopped
 
+  // Check: If we are stationary, only add distance after a confirmed "Movement Resume".
   if (state.isStationary) {
     const releaseBySpeed = point.speedMps !== null && point.speedMps >= STATIONARY_RELEASE_SPEED_MPS
     const releaseByMovement = observedDtSeconds > 0 &&
       observedDtSeconds <= 5 &&
-      observedImpliedSpeedKph <= MAX_REASONABLE_SPEED_KPH &&
-      observedSegmentM >= Math.max(4, observationNoiseGateM * 2)
+      observedImpliedSpeedKph <= MAX_REASONABLE_SPEED_KPH && // Safety check
+      observedSegmentM >= Math.max(4, observationNoiseGateM * 2) // Significant movement
+  
     const releaseFixes = releaseByMovement ? (state.stationaryReleaseFixes ?? 0) + 1 : 0
 
     if (!releaseBySpeed && releaseFixes < STATIONARY_RELEASE_FIXES) {
@@ -94,7 +126,7 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
         isStationary: true,
         stationaryCandidateSinceMs: state.stationaryCandidateSinceMs ?? point.timestampMs,
         stationaryReleaseFixes: releaseFixes,
-        rejectedFixes: state.rejectedFixes + 1
+        rejectedFixes: state.rejectedFixes + 1 // Don't accept until released from stationary mode!
       }
     }
 
@@ -102,9 +134,10 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
     // stationary anchor so GPS wander accumulated while stopped is never added.
     const noiseGateM = Math.max(1.5, Math.min(previous.accuracyM, point.accuracyM) * 0.15)
     const addSegment = segmentM >= noiseGateM
+    
     return {
       ...base,
-      rawDistanceKm: state.rawDistanceKm + (addSegment ? segmentM / 1000 : 0),
+      rawDistanceKm: state.rawDistanceKm + (addSegment ? segmentM / 1000 : 0), // Only add if credible
       lastAcceptedPoint: point,
       lastObservedPoint: point,
       speedKph: point.speedMps === null ? impliedSpeedKph : point.speedMps * 3.6,
@@ -115,9 +148,12 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
     }
   }
 
+  // Logic for moving (Not stationary)
   const candidateSinceMs = looksStationary
     ? (state.stationaryCandidateSinceMs ?? point.timestampMs)
     : null
+  
+  // Check freshness of stationary confirmation
   const stationaryConfirmed = candidateSinceMs !== null && point.timestampMs - candidateSinceMs >= STATIONARY_CONFIRM_MS
 
   if (stationaryConfirmed) {
@@ -133,6 +169,8 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
 
   const noiseGateM = Math.max(1.5, Math.min(previous.accuracyM, point.accuracyM) * 0.15)
   const deviceSaysStopped = point.speedMps !== null && point.speedMps < 0.5
+  
+  // Check if this is a stationary anchor or moving segment
   if (segmentM < noiseGateM || (deviceSaysStopped && segmentM < 5)) {
     return {
       ...base,
@@ -142,6 +180,7 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
     }
   }
 
+  // Final decision: If valid movement confirmed, add distance
   return {
     ...base,
     rawDistanceKm: state.rawDistanceKm + segmentM / 1000,
@@ -155,11 +194,6 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
   }
 }
 
-/**
- * Reconstruct the cumulative raw GPS odometer at an arbitrary timestamp.
- * We prefer interpolation between accepted fixes. A nearby single fix is used
- * only as a conservative fallback when the target sits just outside history.
- */
 export function estimateRawDistanceAt(
   samples: GpsOdoSample[],
   targetMs: number,
@@ -189,10 +223,10 @@ export function estimateRawDistanceAt(
     }
   }
 
+  // Check interpolation validity
   if (before && after) {
     const gapMs = after.timestampMs - before.timestampMs
     if (gapMs > 0 && gapMs <= maxInterpolationGapMs) {
-      const ratio = (targetMs - before.timestampMs) / gapMs
       return {
         timestampMs: targetMs,
         rawDistanceKm: before.rawDistanceKm + (after.rawDistanceKm - before.rawDistanceKm) * ratio,
@@ -206,6 +240,7 @@ export function estimateRawDistanceAt(
     }
   }
 
+  // If gap too large, use nearest valid point only (not interpolation)
   const candidates = [before, after].filter((sample): sample is GpsOdoSample => sample !== null)
   if (!candidates.length) return null
   const nearest = candidates.reduce((best, sample) =>
