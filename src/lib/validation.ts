@@ -22,6 +22,8 @@ export function isSession(value: unknown): value is RallySession {
     !['rawBaselineKm', 'manualOffsetKm', 'timingAnchorDistanceKm', 'timingAnchorIdealElapsedSeconds', 'tcCount'].every(key => finite(value[key]))) return false
   if (value.status !== 'idle' && !finite(value.startMs)) return false
   if (value.id !== undefined && typeof value.id !== 'string') return false
+  if (value.finalResultSource !== undefined && !['captured', 'end-event', 'legacy-estimate', 'legacy-unverified'].includes(value.finalResultSource)) return false
+  if (value.resultSettingsInferred !== undefined && typeof value.resultSettingsInferred !== 'boolean') return false
   if (value.settingsSnapshot !== undefined && !isSettings(value.settingsSnapshot)) return false
   if (value.finalResult !== undefined && (!record(value.finalResult) ||
     !['distanceKm', 'actualElapsedSeconds', 'idealElapsedSeconds', 'deltaSeconds'].every(key => finite(value.finalResult[key])))) return false
@@ -56,7 +58,8 @@ export function isGps(value: unknown): value is GpsState {
     (value.distanceUncertain === undefined || typeof value.distanceUncertain === 'boolean') &&
     (value.isStationary === undefined || typeof value.isStationary === 'boolean') &&
     (value.stationaryCandidateSinceMs === undefined || nullableNumber(value.stationaryCandidateSinceMs)) &&
-    (value.stationaryReleaseFixes === undefined || finite(value.stationaryReleaseFixes))
+    (value.stationaryReleaseFixes === undefined || finite(value.stationaryReleaseFixes)) &&
+    (value.stationaryReleasePoint === undefined || value.stationaryReleasePoint === null || isGpsPoint(value.stationaryReleasePoint))
 }
 
 export function validateStoredValue(key: string, value: unknown): boolean {

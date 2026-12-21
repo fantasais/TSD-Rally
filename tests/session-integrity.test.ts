@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { finishSession, restoreSession, sessionResult, startSession, tcOdoAdjustment } from '../src/lib/session.ts'
+import { finishSession, restoreSession, resultNotice, sessionResult, startSession, tcOdoAdjustment } from '../src/lib/session.ts'
 import type { RallySession, RallySettings } from '../src/types.ts'
 
 const idle: RallySession = { status: 'idle', startMs: null, stopMs: null, rawBaselineKm: 0, manualOffsetKm: 0,
@@ -30,3 +30,19 @@ assert.ok(Math.abs(firstCorrection.offsetDelta + 0.1) < 1e-9)
 assert.equal(tcOdoAdjustment({ ...tc, liveOdoAdjustmentKm: firstCorrection.adjustment }, 10, 10.1, 'manual').offsetDelta, 0)
 assert.ok(Math.abs(tcOdoAdjustment({ ...tc, liveOdoAdjustmentKm: firstCorrection.adjustment }, 10, 10, 'gps-auto').offsetDelta - 0.1) < 1e-9)
 console.log('Run protection, pinned settings and immutable final results: PASS')
+
+const historical = { ...legacy, finalResultSource: undefined, stopMs: 601000,
+  eventLogs: [{ id: 'end', atMs: 601000, type: 'session-ended' as const, message: 'End', odoKm: 12 }] }
+const fromEvent = restoreSession(historical, settings, 1000)
+assert.equal(fromEvent.finalResult?.distanceKm, 12)
+assert.equal(fromEvent.finalResultSource, 'end-event')
+assert.equal(fromEvent.resultSettingsInferred, true)
+assert.match(resultNotice(fromEvent)!, /inferred settings/)
+const estimate = restoreSession({ ...historical, eventLogs: [] }, settings, 1000)
+assert.equal(estimate.finalResultSource, 'legacy-estimate')
+assert.match(resultNotice(estimate)!, /later GPS travel/)
+const frozen = restoreSession({ ...historical, finalResult: at10 }, settings, 1000)
+assert.deepEqual(frozen.finalResult, at10)
+assert.equal(frozen.finalResultSource, 'legacy-unverified')
+assert.deepEqual(restoreSession(stopped, settings, 1000), stopped)
+assert.equal(resultNotice(stopped), null)

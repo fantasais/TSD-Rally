@@ -1,7 +1,7 @@
 {
   "name": "tsd-rally",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "engines": {
     "node": "22.x"
@@ -12,7 +12,8 @@
     "build": "npm run prepare:ocr && tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "node scripts/run-tests.mjs",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:production": "node scripts/test-production.mjs"
   },
   "dependencies": {
     "@tesseract.js-data/eng": "1.0.0",

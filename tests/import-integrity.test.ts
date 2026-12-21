@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { dedupeAndAnnotate, parseDurationText } from '../src/lib/chartImport.ts'
+import { dedupeAndAnnotate, parseDurationText, zoneMarking } from '../src/lib/chartImport.ts'
 import { boundedJob } from '../src/lib/asyncJob.ts'
 const row = { fromKm: 0, toKm: 5, mode: 'speed' as const, speedKph: 30, durationSeconds: 0, confidence: 'high' as const, note: '' }
 assert.equal(dedupeAndAnnotate([row, { ...row }]).length, 1)
@@ -24,3 +24,9 @@ await assert.rejects(job, { name: 'AbortError' })
 await assert.rejects(boundedJob(new Promise<never>(() => {}), new AbortController().signal, 5, 'timed out'), /timed out/)
 assert.equal(await boundedJob(Promise.resolve(42), new AbortController().signal, 100, 'timed out'), 42)
 console.log('Conflicting chart preservation, duration parsing and cancellation/timeout: PASS')
+
+assert.deepEqual(zoneMarking('DZ 1 MINUTE'), { isZone: true, zoneType: 'DZ', valueText: '1 MINUTE' })
+assert.deepEqual(zoneMarking('20 FZ'), { isZone: true, zoneType: 'FZ', valueText: '20' })
+assert.equal(zoneMarking('DZ/FZ 20').zoneType, undefined)
+assert.equal(parseDurationText('DZ/FZ 1 MINUTE'), 60)
+assert.equal(dedupeAndAnnotate([{ ...row, mode: 'zone_speed', zoneType: 'DZ' }, { ...row, mode: 'zone_speed', zoneType: 'FZ' }]).length, 2)

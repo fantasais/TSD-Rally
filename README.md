@@ -1,4 +1,4 @@
-# TSD Rally 1.1.1
+# TSD Rally 1.1.2
 
 Android-first TSD rally PWA with GPS distance, TC/SFTC records and local photo/PDF speed-chart import. OCR runs on the device with Tesseract/WebAssembly. No API key or scan billing is required.
 
@@ -46,14 +46,17 @@ npm run dev
 ```sh
 npx playwright install chromium
 npm run test:e2e
+npm run test:e2e:production
 ```
 
 GitHub Actions runs unit/regression tests, production compilation and browser tests on Node 22. The dependency lockfile is committed. `npm run prepare:ocr` copies the locally installed OCR assets before development/build; dependency install scripts are not required.
 
-For a production-bundle browser check, serve `dist` with `npm run preview -- --host 127.0.0.1 --port 4173`, then set `APP_TEST_URL=http://127.0.0.1:4173` when running Playwright. Verify offline readiness and reload using the production service worker as well.
+After building, `npm run test:e2e:production` starts a preview server and runs the full suite, including service-worker installation, offline reload and offline PDF/photo import. CI runs both the development and production suites. Set `APP_TEST_URL` to test an existing deployment.
 
 Deploy with the Vite preset, `npm run build`, output `dist`. Releases can be built directly from the existing V1.1 branch without merging or changing main.
 
 ## Road validation
 
 Automated GPS tests use simulated fixes, not a measured road trial. Validate stationary drift, slow travel, turns, GPS loss/recovery, background/foreground behavior and odometer corrections on the target phone. The app cannot reconstruct road distance while the browser or GPS is suspended. Roadbook distance remains the master reference.
+
+Stationary lock requires three consecutive credible moving fixes. Stopped, rejected or inconsistent fixes reset confirmation. Explicit imported DZ/FZ labels are retained; unidentified zones require a choice before loading. Legacy completed runs use a recorded end-distance where available and display uncertainty when the original result or settings cannot be verified. OFFLINE READY stays visible in Setup and is hidden during an active Rally once installation is complete; GPS and storage warnings remain visible.

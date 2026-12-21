@@ -3,6 +3,7 @@ import { isGpsPoint } from './validation.ts'
 
 export const MAX_FIX_GAP_MS = 10_000
 export const STALE_FIX_MS = 5_000
+export const STATIONARY_RELEASE_FIXES = 3
 const MAX_REASONABLE_SPEED_KPH = 180
 
 export function haversineMeters(a: GpsPoint, b: GpsPoint): number {
@@ -18,7 +19,8 @@ export function pointFromPosition(position: GeolocationPosition): GpsPoint {
 
 export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
   const received = { ...state, lastReceivedFixMs: Math.max(state.lastReceivedFixMs ?? 0, point.timestampMs) }
-  const reject = () => ({ ...received, rejectedFixes: state.rejectedFixes + 1 })
+  const reject = () => ({ ...received, rejectedFixes: state.rejectedFixes + 1,
+    ...(state.isStationary ? { stationaryReleaseFixes: 0, stationaryReleasePoint: null } : {}) })
   if (!isGpsPoint(point) || point.accuracyM > 50 || (point.speedMps !== null && (point.speedMps < 0 || point.speedMps * 3.6 > MAX_REASONABLE_SPEED_KPH))) return reject()
   const observed = state.lastObservedPoint ?? state.lastAcceptedPoint
   if (observed && point.timestampMs <= observed.timestampMs) return reject()
@@ -26,8 +28,8 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
     acceptedFixes: state.acceptedFixes + 1, lastObservedPoint: point }
   const rebase = (gap: boolean): GpsState => ({ ...trusted, lastAcceptedPoint: point,
     speedKph: point.speedMps === null ? null : point.speedMps * 3.6,
-    isStationary: false, stationaryCandidateSinceMs: point.speedMps !== null && point.speedMps < 0.4 ? point.timestampMs : null,
-    stationaryReleaseFixes: 0, distanceUncertain: state.distanceUncertain || gap,
+    isStationary: gap && state.isStationary, stationaryCandidateSinceMs: point.speedMps !== null && point.speedMps < 0.4 ? point.timestampMs : null,
+    stationaryReleaseFixes: 0, stationaryReleasePoint: null, distanceUncertain: state.distanceUncertain || gap,
     trackingSegment: (state.trackingSegment ?? 0) + (gap ? 1 : 0) })
 
   if (!state.lastAcceptedPoint) return rebase(false)
@@ -51,16 +53,23 @@ export function processGpsPoint(state: GpsState, point: GpsPoint): GpsState {
   if (state.isStationary) {
     const bySpeed = point.speedMps !== null && point.speedMps >= 0.8
     const byDistance = !reportedStopped && segmentM >= Math.max(10, accuracy * 2)
-    const releaseFixes = byDistance ? state.stationaryReleaseFixes + 1 : 0
-    if (!bySpeed && releaseFixes < 2) return { ...trusted, speedKph: 0, stationaryReleaseFixes: releaseFixes }
+    const observationAccuracy = Math.max(observed?.accuracyM ?? accuracy, point.accuracyM)
+    const previousCandidate = state.stationaryReleasePoint
+    const progressed = !previousCandidate || segmentM > haversineMeters(anchor, previousCandidate) + Math.max(0.5, accuracy * 0.05)
+    const displaced = segmentM >= Math.max(3, accuracy * 1.25) && observedM >= Math.max(0.75, observationAccuracy * 0.1)
+    const speedConsistent = point.speedMps === null || observedM <= point.speedMps * observedDt + Math.max(5, observationAccuracy * 2)
+    const credible = (bySpeed || byDistance) && displaced && progressed && speedConsistent && observedDt <= STALE_FIX_MS / 1000
+    const releaseFixes = credible ? (state.stationaryReleaseFixes ?? 0) + 1 : 0
+    if (releaseFixes < STATIONARY_RELEASE_FIXES) return { ...trusted, speedKph: 0,
+      stationaryReleaseFixes: releaseFixes, stationaryReleasePoint: credible ? point : null }
     return { ...trusted, rawDistanceKm: state.rawDistanceKm + segmentM / 1000,
-      lastAcceptedPoint: point, speedKph: point.speedMps === null ? impliedSpeedKph : point.speedMps * 3.6,
-      isStationary: false, stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0 }
+      lastAcceptedPoint: point, speedKph: point.speedMps === null ? observedM / observedDt * 3.6 : point.speedMps * 3.6,
+      isStationary: false, stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0, stationaryReleasePoint: null }
   }
 
   const candidate = looksStopped ? (state.stationaryCandidateSinceMs ?? point.timestampMs) : null
   if (candidate !== null && point.timestampMs - candidate >= 3000) {
-    return { ...trusted, isStationary: true, speedKph: 0, stationaryCandidateSinceMs: candidate, stationaryReleaseFixes: 0 }
+    return { ...trusted, isStationary: true, speedKph: 0, stationaryCandidateSinceMs: candidate, stationaryReleaseFixes: 0, stationaryReleasePoint: null }
   }
   const noiseGate = point.speedMps === null ? Math.max(3, accuracy * 1.25) : Math.max(1.5, accuracy * 0.15)
   if (segmentM < noiseGate || (reportedStopped && segmentM < Math.max(15, accuracy * 2))) {

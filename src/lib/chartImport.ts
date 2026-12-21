@@ -1,14 +1,23 @@
+import type { ZoneType } from '../types'
+
 export type LocalOcrMode = 'speed' | 'time' | 'zone_speed' | 'zone_time'
 export type ConfidenceLabel = 'high' | 'medium' | 'low'
 export type LocalOcrRow = {
   fromKm: number; toKm: number; mode: LocalOcrMode; speedKph: number; durationSeconds: number;
-  confidence: ConfidenceLabel; note: string
+  confidence: ConfidenceLabel; note: string; zoneType?: ZoneType
+}
+
+export function zoneMarking(value: string): { isZone: boolean; zoneType?: ZoneType; valueText: string } {
+  const labels = value.toUpperCase().match(/\b(?:DZ|FZ)\b/g) ?? []
+  const unique = [...new Set(labels)]
+  return { isZone: labels.length > 0, zoneType: unique.length === 1 ? unique[0] as ZoneType : undefined,
+    valueText: value.replace(/\bDZ\s*\/\s*FZ\b|\b(?:DZ|FZ)\b/gi, '').trim() }
 }
 
 export function cleanNumericText(value: string) { return value.toUpperCase().replace(/[OQ]/g, '0').replace(/,/g, '.') }
 
 export function parseDurationText(value: string): number | null {
-  const text = value.toUpperCase().replace(/,/g, '.').trim().replace(/\b(?:DZ|FZ|TIME)\b/g, '').trim()
+  const text = zoneMarking(value).valueText.toUpperCase().replace(/,/g, '.').trim().replace(/\bTIME\b/g, '').trim()
   const colon = /^(\d+)\s*:\s*(\d{1,2}(?:\.\d+)?)$/.exec(text)
   if (colon) return Number(colon[2]) < 60 ? Math.round(Number(colon[1]) * 60 + Number(colon[2])) : null
   const units = /^(\d+(?:\.\d+)?)\s*(?:MINUTES?|MINS?|M1N)(?:\s+(\d+(?:\.\d+)?)\s*(?:SECONDS?|SECS?|S))?$/.exec(text)
@@ -35,7 +44,7 @@ export function dedupeAndAnnotate(rows: LocalOcrRow[]): LocalOcrRow[] {
     const sameDistance = (candidate: LocalOcrRow) => Number.isFinite(row.fromKm) && Number.isFinite(row.toKm) &&
       Math.abs(candidate.fromKm - row.fromKm) < 0.001 && Math.abs(candidate.toKm - row.toKm) < 0.001
     const matches = unique.filter(sameDistance)
-    const same = matches.find(candidate => candidate.mode === row.mode && candidate.speedKph === row.speedKph && candidate.durationSeconds === row.durationSeconds)
+    const same = matches.find(candidate => candidate.mode === row.mode && candidate.zoneType === row.zoneType && candidate.speedKph === row.speedKph && candidate.durationSeconds === row.durationSeconds)
     if (same) {
       if (row.confidence !== 'high') same.confidence = 'low'
       continue

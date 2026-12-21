@@ -15,6 +15,10 @@ export function sessionResult(session: RallySession, rawKm: number, setup: Rally
   if (session.status === 'stopped' && session.finalResult) return session.finalResult
   const settings = session.settingsSnapshot ?? setup
   const distanceKm = Math.max(0, Math.max(0, rawKm - session.rawBaselineKm) * settings.calibrationFactor + session.manualOffsetKm)
+  return resultAtDistance(session, distanceKm, settings, nowMs)
+}
+
+function resultAtDistance(session: RallySession, distanceKm: number, settings: RallySettings, nowMs: number): RallyResult {
   const endMs = session.status === 'stopped' ? (session.stopMs ?? nowMs) : nowMs
   const actualElapsedSeconds = session.startMs !== null && session.status !== 'idle' && session.status !== 'armed'
     ? Math.max(0, (endMs - session.startMs) / 1000) : 0
@@ -41,11 +45,34 @@ export function finishSession(session: RallySession, rawKm: number, settings: Ra
   if (session.status === 'stopped' && session.finalResult) return session
   const stopped: RallySession = { ...session, status: 'stopped', stopMs: session.stopMs ?? nowMs,
     settingsSnapshot: session.settingsSnapshot ?? structuredClone(settings), pendingRestartTcId: null, pendingSftcId: null }
-  return { ...stopped, finalResult: sessionResult(stopped, rawKm, settings, nowMs) }
+  return { ...stopped, finalResult: sessionResult(stopped, rawKm, settings, nowMs), finalResultSource: 'captured' }
 }
 
 export function restoreSession(session: RallySession, settings: RallySettings, rawKm: number): RallySession {
   if (session.status === 'idle') return session
   const restored = { ...session, id: session.id ?? crypto.randomUUID(), settingsSnapshot: session.settingsSnapshot ?? structuredClone(settings) }
-  return restored.status === 'stopped' ? finishSession(restored, rawKm, settings, Date.now()) : restored
+  if (restored.status !== 'stopped') return { ...restored, resultSettingsInferred: session.resultSettingsInferred ?? !session.settingsSnapshot }
+  if (restored.finalResult && restored.finalResultSource) return restored
+  const endEvent = (session.eventLogs ?? []).filter(event => event.type === 'session-ended' &&
+    typeof event.odoKm === 'number' && Number.isFinite(event.odoKm) && event.odoKm >= 0 &&
+    session.stopMs !== null && Math.abs(event.atMs - session.stopMs) <= 1000)
+    .sort((a, b) => b.atMs - a.atMs)[0]
+  // Older V1.1 releases did not record provenance. Never silently overwrite a
+  // frozen result; label it if its capture cannot be checked against the end event.
+  if (restored.finalResult) return { ...restored,
+    finalResultSource: endEvent && Math.abs(endEvent.odoKm! - restored.finalResult.distanceKm) < 1e-6 ? 'end-event' : 'legacy-unverified',
+    resultSettingsInferred: session.resultSettingsInferred ?? !session.settingsSnapshot }
+  const stopped = finishSession(restored, rawKm, settings, restored.stopMs ?? Date.now())
+  return { ...stopped, finalResult: endEvent
+    ? resultAtDistance(stopped, endEvent.odoKm!, stopped.settingsSnapshot!, stopped.stopMs!)
+    : stopped.finalResult,
+    finalResultSource: endEvent ? 'end-event' : 'legacy-estimate', resultSettingsInferred: !session.settingsSnapshot }
+}
+
+export function resultNotice(session: RallySession): string | null {
+  if (session.status !== 'stopped') return null
+  if (session.finalResultSource === 'legacy-estimate') return 'Estimated legacy result: no end-distance was recorded. The reconstruction may include later GPS travel; the final distance and timing are uncertain.'
+  if (session.finalResultSource === 'legacy-unverified' || (session.finalResult && !session.finalResultSource)) return 'This frozen result came from an older release without verifiable capture information. Its values have been preserved.'
+  if (session.resultSettingsInferred) return 'Distance was restored from the recorded end event or captured at completion. Historical timing uses inferred settings and may differ from the original chart or calibration.'
+  return null
 }

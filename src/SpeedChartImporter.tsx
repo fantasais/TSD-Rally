@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createWorker, OEM, PSM } from 'tesseract.js'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import type { SpeedSector } from './types'
+import type { SpeedSector, ZoneType } from './types'
 import { validateSectorWarnings } from './lib/tsd'
 import { boundedJob } from './lib/asyncJob'
-import { cleanNumericText, parseDurationText, dedupeAndAnnotate } from './lib/chartImport'
+import { cleanNumericText, parseDurationText, zoneMarking, dedupeAndAnnotate } from './lib/chartImport'
 import type { LocalOcrMode, LocalOcrRow, ConfidenceLabel } from './lib/chartImport'
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl
@@ -231,21 +231,24 @@ function normalizeSpeed(number: number) {
 }
 
 function parseSpeedOrTime(value: string) {
+  const marking = zoneMarking(value)
   const durationSeconds = parseDurationText(value)
   if (durationSeconds !== null) {
     return {
-      mode: 'time' as const,
+      mode: marking.isZone ? 'zone_time' as const : 'time' as const,
+      zoneType: marking.zoneType,
       speedKph: 0,
       durationSeconds
     }
   }
 
   if (/MIN|SEC|:/.test(cleanNumericText(value))) return null
-  const number = parseNumber(value)
+  const number = parseNumber(marking.valueText)
   if (number === null) return null
 
   return {
-    mode: 'speed' as const,
+    mode: marking.isZone ? 'zone_speed' as const : 'speed' as const,
+    zoneType: marking.zoneType,
     speedKph: normalizeSpeed(number),
     repaired: normalizeSpeed(number) !== number,
     durationSeconds: 0
@@ -905,6 +908,7 @@ function rowFromWholePageWords(words: FlatWord[], geometry: HeaderGeometry, cent
     fromKm: from.value ?? Number.NaN,
     toKm: to.value ?? Number.NaN,
     mode: parsedSpeed?.mode ?? 'speed',
+    zoneType: parsedSpeed?.zoneType,
     speedKph: parsedSpeed?.speedKph ?? 0,
     durationSeconds: parsedSpeed?.durationSeconds ?? 0,
     confidence: inserted ? 'low' : confidenceLabel(averageConfidence),
@@ -947,7 +951,11 @@ async function repairWorkingRow(
   if (needsValue) {
     const reading = await readSpeedCell(worker, canvas, rectForCell(geometry, row, 'value'))
     if (reading.value) {
-      row.mode = reading.value.mode
+      const wasZone = row.mode.startsWith('zone_')
+      const conflicting = row.zoneType && reading.value.zoneType && row.zoneType !== reading.value.zoneType
+      row.zoneType = conflicting ? undefined : reading.value.zoneType ?? row.zoneType
+      row.mode = wasZone && !reading.value.mode.startsWith('zone_') ? (isTimedMode(reading.value.mode) ? 'zone_time' : 'zone_speed') : reading.value.mode
+      if (conflicting) row.note = 'Conflicting DZ/FZ readings: select the identity from the original.'
       row.speedKph = reading.value.speedKph
       row.durationSeconds = reading.value.durationSeconds
       row.valueConfidence = reading.confidence
@@ -1055,12 +1063,14 @@ function parseStructuredPdfLine(line: string): LocalOcrRow | null {
   const toKm = Number(toText)
   if (!Number.isFinite(fromKm) || !Number.isFinite(toKm)) return null
 
+  const marking = zoneMarking(valueText)
   const durationSeconds = parseDurationText(valueText)
   if (durationSeconds !== null) {
     return {
       fromKm,
       toKm,
-      mode: 'time',
+      mode: marking.isZone ? 'zone_time' : 'time',
+      zoneType: marking.zoneType,
       speedKph: 0,
       durationSeconds,
       confidence: 'high',
@@ -1068,12 +1078,13 @@ function parseStructuredPdfLine(line: string): LocalOcrRow | null {
     }
   }
 
-  const speed = parseNumber(valueText)
+  const speed = parseNumber(marking.valueText)
   if (speed === null) return null
   return {
     fromKm,
     toKm,
-    mode: 'speed',
+    mode: marking.isZone ? 'zone_speed' : 'speed',
+    zoneType: marking.zoneType,
     speedKph: normalizeSpeed(speed),
     durationSeconds: 0,
     confidence: normalizeSpeed(speed) === speed ? 'high' : 'low',
@@ -1270,6 +1281,7 @@ async function recognizeSpeedChartPhoto(file: File, onProgress?: ProgressCallbac
       fromKm: row.fromKm,
       toKm: row.toKm,
       mode: row.mode,
+      zoneType: row.zoneType,
       speedKph: row.speedKph,
       durationSeconds: row.durationSeconds,
       confidence: row.confidence,
@@ -1340,6 +1352,7 @@ function hardIssues(rows: ReviewRow[]): string[] {
     if (!Number.isFinite(row.fromKm) || !Number.isFinite(row.toKm) || row.toKm <= row.fromKm || row.fromKm < 0) {
       issues.push(`Row ${n}: check START / END ODO.`)
     }
+    if (row.mode.startsWith('zone_') && !row.zoneType) issues.push(`Row ${index + 1}: select DZ or FZ.`)
     if ((row.mode === 'speed' || row.mode === 'zone_speed') && (!Number.isFinite(row.speedKph) || !(row.speedKph > 0))) {
       issues.push(`Row ${n}: check speed.`)
     }
@@ -1392,7 +1405,7 @@ function toSectors(rows: ReviewRow[]): SpeedSector[] {
         toKm: row.toKm,
         speedKph: 0,
         kind: 'zone',
-        zoneType: 'FZ',
+        zoneType: row.zoneType,
         zoneBasis: 'time',
         zoneDurationSeconds: row.durationSeconds
       }
@@ -1404,7 +1417,7 @@ function toSectors(rows: ReviewRow[]): SpeedSector[] {
       toKm: row.toKm,
       speedKph: row.speedKph,
       kind: 'zone',
-      zoneType: 'FZ',
+      zoneType: row.zoneType,
       zoneBasis: 'speed'
     }
   })
@@ -1688,16 +1701,19 @@ export default function SpeedChartImporter({ onLoad }: Props) {
 
                     <select
                       aria-label={`Row ${index + 1} type`}
-                      value={row.mode}
+                      value={row.mode.startsWith('zone_') ? `${row.zoneType ?? 'unknown'}:${row.mode}` : row.mode}
                       onChange={(e) => {
-                        update(row.id, { mode: e.target.value as LocalOcrMode, reviewed: false })
+                        const parts = e.target.value.split(':')
+                        update(row.id, { mode: parts.at(-1) as LocalOcrMode, zoneType: parts.length === 2 && parts[0] !== 'unknown' ? parts[0] as ZoneType : undefined, reviewed: false })
                         window.requestAnimationFrame(() => settleRow(row.id))
                       }}
                     >
                       <option value="speed">SPEED</option>
                       <option value="time">TIME</option>
-                      <option value="zone_speed">DZ/FZ SPD</option>
-                      <option value="zone_time">DZ/FZ TIME</option>
+                      <option value="unknown:zone_speed">ZONE SPD ?</option>
+                      <option value="unknown:zone_time">ZONE TIME ?</option>
+                      <option value="DZ:zone_speed">DZ SPD</option><option value="FZ:zone_speed">FZ SPD</option>
+                      <option value="DZ:zone_time">DZ TIME</option><option value="FZ:zone_time">FZ TIME</option>
                     </select>
 
                     <button className="ocr-remove-button" aria-label={`Remove row ${index + 1}`} onClick={() => remove(row.id)}>×</button>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RallyResult, RallySession, RallySettings } from './types'
+import { resultNotice } from './lib/session'
 import { ARCHIVE_KEY, downloadText, getStorageIssue, loadJson, parseBackup, subscribeStorageIssue } from './lib/storage'
 
 export function StorageStatus() {
@@ -16,7 +17,7 @@ export default function SessionTools({ session, result, settings, onRestore }: {
   const archivedRuns = useMemo(() => loadJson<RallySession[]>(ARCHIVE_KEY, []), [session])
   const exportBackup = () => downloadText(`tsd-rally-${new Date().toISOString().slice(0, 10)}.json`,
     JSON.stringify({ version: 1, settings, session: session.status === 'idle' ? session : { ...session, status: 'stopped',
-      stopMs: session.stopMs ?? Date.now(), settingsSnapshot: session.settingsSnapshot ?? settings, finalResult: result,
+      stopMs: session.stopMs ?? Date.now(), settingsSnapshot: session.settingsSnapshot ?? settings, finalResult: result, finalResultSource: session.finalResultSource ?? (session.status === 'stopped' ? 'legacy-unverified' : 'captured'),
       pendingRestartTcId: null, pendingSftcId: null }, archives: loadJson<RallySession[]>(ARCHIVE_KEY, []) }, null, 2))
   const exportCsv = () => {
     const quote = (s: unknown) => `"${String(s ?? '').replaceAll('"', '""')}"`
@@ -48,7 +49,7 @@ export default function SessionTools({ session, result, settings, onRestore }: {
     <details><summary>SAVED RUNS</summary>{archivedRuns.slice().reverse().map(run =>
       <div className="tc-log-row" key={run.id ?? run.startMs}>
         <span>{run.startMs === null ? 'Unstarted' : new Date(run.startMs).toLocaleString()}</span>
-        <strong>{run.finalResult?.distanceKm.toFixed(3) ?? '—'} km</strong><span>{run.tcLogs?.length ?? 0} TC / {run.sftcLogs?.length ?? 0} SFTC</span>
+        <strong>{run.finalResult?.distanceKm.toFixed(3) ?? '—'} km</strong>{resultNotice(run) && <span className="warning-box">{resultNotice(run)}</span>}<span>{run.tcLogs?.length ?? 0} TC / {run.sftcLogs?.length ?? 0} SFTC</span>
       </div>)}
     </details>
   </section>

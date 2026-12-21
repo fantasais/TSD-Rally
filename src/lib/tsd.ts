@@ -49,6 +49,7 @@ export function validateSectors(sectors: SpeedSector[]): string[] {
 
   sorted.forEach((segment, index) => {
     const kind = segmentKind(segment)
+    if (kind === 'zone' && !segment.zoneType) errors.push(`Entry ${index + 1}: select DZ or FZ.`)
     const label = kind === 'zone' ? `${segment.zoneType ?? 'DZ/FZ'} zone` : 'speed sector'
 
     if (!Number.isFinite(segment.fromKm) || !Number.isFinite(segment.toKm)) {
@@ -214,7 +215,7 @@ export function nextSpeedChange(distanceKm: number, sectors: SpeedSector[]): Nex
     distanceKm: Math.max(0, sorted[index].toKm - distanceKm),
     nextSpeedKph: effectiveSpeedKph(next),
     nextKind: kind,
-    nextZoneType: kind === 'zone' ? (next.zoneType ?? 'FZ') : null,
+    nextZoneType: kind === 'zone' ? (next.zoneType ?? null) : null,
     nextZoneBasis: kind === 'zone' ? zoneBasis(next) : null,
     nextZoneDurationSeconds: kind === 'zone' && zoneBasis(next) === 'time' ? Math.max(0, next.zoneDurationSeconds ?? 0) : null
   }

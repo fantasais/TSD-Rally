@@ -209,7 +209,7 @@ test('hybrid PDF reads scanned pages after text pages, and image OCR can be canc
 })
 
 test('installed production bundle reloads and imports PDF and photo charts offline', async ({ page, context }) => {
-  test.skip(!process.env.APP_TEST_URL, 'Requires the built production service worker')
+  test.skip(!process.env.APP_TEST_URL && process.env.APP_TEST_BUILD !== 'production', 'Requires the built production service worker')
   test.setTimeout(120000)
   await page.goto('/')
   await expect(page.locator('.offline-status')).toHaveText(/^OFFLINE READY/, { timeout: 60000 })
@@ -232,4 +232,89 @@ test('installed production bundle reloads and imports PDF and photo charts offli
   if (await page.locator('.ocr-error').isVisible()) throw new Error(await page.locator('.ocr-error').innerText())
   await expect(page.locator('.ocr-review-row')).toHaveCount(3)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await page.getByRole('button', { name: 'CANCEL', exact: true }).click()
+  await expect(page.locator('.offline-status')).toHaveText(/^OFFLINE READY/)
+  await page.getByRole('button', { name: 'START NOW', exact: true }).click()
+  await expect(page.locator('.offline-status')).toHaveCount(0)
+  await expect(page.locator('.rally-footer')).toBeHidden()
+  await expect(page.getByRole('status').filter({ hasText: 'GPS acquiring' })).toBeVisible()
+
+})
+
+test('stationary lock ignores one speed spike and confirms three moving fixes', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-18T10:00:00+05:30') })
+  await page.clock.pauseAt(new Date('2026-12-18T10:00:01+05:30'))
+  await page.goto('/')
+  await page.getByRole('button', { name: 'START NOW', exact: true }).click()
+  const fix = async (m: number, speed: number) => page.evaluate(({ m, speed }) => (window as any).__gps.emit(m, 4, speed), { m, speed })
+  await fix(0, 0)
+  await page.clock.fastForward(1000); await fix(0, 0)
+  await page.clock.fastForward(3000); await fix(0, 0)
+  expect((await saved(page, 'tsd:gps:v01')).isStationary).toBe(true)
+  await page.clock.fastForward(1000); await fix(10, 2.5)
+  expect((await saved(page, 'tsd:gps:v01')).rawDistanceKm).toBe(0)
+  await page.clock.fastForward(1000); await fix(0, 0)
+  expect((await saved(page, 'tsd:gps:v01')).stationaryReleaseFixes).toBe(0)
+  for (const m of [10, 15]) {
+    await page.clock.fastForward(1000); await fix(m, 2.5)
+    expect((await saved(page, 'tsd:gps:v01')).isStationary).toBe(true)
+    expect((await saved(page, 'tsd:gps:v01')).rawDistanceKm).toBe(0)
+  }
+  await page.clock.fastForward(1000); await fix(20, 2.5)
+  expect((await saved(page, 'tsd:gps:v01')).isStationary).toBe(false)
+  expect((await saved(page, 'tsd:gps:v01')).rawDistanceKm).toBeCloseTo(0.02, 3)
+})
+
+test('PDF preserves DZ and FZ identity and requires unidentified zones to be selected', async ({ page }) => {
+  await page.goto('/')
+  await page.locator('input[type=file]').first().setInputFiles({ name: 'zones.pdf', mimeType: 'application/pdf', buffer: makePdf([{ lines: ['0.000 5.000 30', '5.000 6.000 DZ 1 MINUTE', '6.000 7.000 FZ 20', '7.000 8.000 1 MINUTE'] }]) })
+  await expect(page.locator('.ocr-review-row')).toHaveCount(4)
+  await expect(page.getByLabel('Row 2 type', { exact: true })).toHaveValue('DZ:zone_time')
+  await expect(page.getByLabel('Row 3 type', { exact: true })).toHaveValue('FZ:zone_speed')
+  const confirm = page.getByRole('button', { name: 'CONFIRM & LOAD', exact: true })
+  await expect(page.getByRole('checkbox', { name: 'I checked every row against the original' })).toBeDisabled()
+  await expect(confirm).toBeDisabled()
+  await page.getByLabel('Row 4 type', { exact: true }).selectOption('DZ:zone_time')
+  await page.getByRole('checkbox', { name: 'I checked every row against the original' }).check()
+  await confirm.click()
+  const settings = await saved(page, 'tsd:settings:v03')
+  expect(settings.sectors.map((s: any) => s.zoneType ?? null)).toEqual([null, 'DZ', 'FZ', 'DZ'])
+  expect(settings.sectors[1].zoneDurationSeconds).toBe(60)
+})
+
+test('legacy completed sessions use the recorded end-distance and expose uncertain reconstruction', async ({ page }) => {
+  // Seed after pagehide flushes the previous app's in-memory state.
+  await page.addInitScript(() => {
+    const fixture = sessionStorage.getItem('legacy-fixture')
+    if (fixture) {
+      const { run, gps } = JSON.parse(fixture)
+      localStorage.setItem('tsd:session:v03', JSON.stringify(run))
+      if (gps) localStorage.setItem('tsd:gps:v01', JSON.stringify(gps))
+      sessionStorage.removeItem('legacy-fixture')
+    }
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'START NOW', exact: true }).click()
+  await page.getByRole('button', { name: 'END SESSION', exact: true }).click()
+  await page.evaluate(() => {
+    const run = JSON.parse(localStorage.getItem('tsd:session:v03')!)
+    delete run.finalResult; delete run.finalResultSource; delete run.settingsSnapshot
+    run.eventLogs.find((e: any) => e.type === 'session-ended').odoKm = 12
+    const gps = JSON.parse(localStorage.getItem('tsd:gps:v01')!); gps.rawDistanceKm = 1000
+    sessionStorage.setItem('legacy-fixture', JSON.stringify({ run, gps }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: 'RALLY', exact: true }).click()
+  await expect(page.locator('.session-summary')).toContainText('12.000')
+  await expect(page.locator('.session-summary')).toContainText('inferred settings')
+  expect((await saved(page)).finalResultSource).toBe('end-event')
+  await page.evaluate(() => {
+    const run = JSON.parse(localStorage.getItem('tsd:session:v03')!)
+    delete run.finalResult; delete run.finalResultSource; run.eventLogs = []
+    sessionStorage.setItem('legacy-fixture', JSON.stringify({ run }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: 'RALLY', exact: true }).click()
+  await expect(page.locator('.session-summary')).toContainText('Estimated legacy result')
+  expect((await saved(page)).finalResultSource).toBe('legacy-estimate')
 })

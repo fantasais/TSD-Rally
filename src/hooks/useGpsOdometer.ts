@@ -16,7 +16,7 @@ export function useGpsOdometer() {
     const saved = loadJson<GpsState>(GPS_KEY, EMPTY_GPS)
     return { gps: { ...EMPTY_GPS, ...saved, enabled: false, error: null, speedKph: null, lastFixMs: null,
       lastReceivedFixMs: null, lastAcceptedPoint: null, lastObservedPoint: null, isStationary: false,
-      stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0,
+      stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0, stationaryReleasePoint: null,
       distanceUncertain: saved.distanceUncertain || saved.enabled,
       trackingSegment: (saved.trackingSegment ?? 0) + 1 },
       history: loadJson<GpsOdoSample[]>(HISTORY_KEY, []).filter(s => s.timestampMs >= Date.now() - HISTORY_WINDOW_MS) }
@@ -52,7 +52,7 @@ export function useGpsOdometer() {
     const previous = gpsRef.current
     commit({ ...previous, enabled: true, error: null, speedKph: null, lastFixMs: null, lastReceivedFixMs: null,
       lastAcceptedPoint: null, lastObservedPoint: null, isStationary: false,
-      stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0,
+      stationaryCandidateSinceMs: null, stationaryReleaseFixes: 0, stationaryReleasePoint: null,
       distanceUncertain: previous.distanceUncertain || previous.lastFixMs !== null,
       trackingSegment: (previous.trackingSegment ?? 0) + 1 })
     const id = navigator.geolocation.watchPosition(position => {

@@ -103,6 +103,8 @@ export type RallySession = {
   id?: string
   settingsSnapshot?: RallySettings
   finalResult?: RallyResult
+  finalResultSource?: 'captured' | 'end-event' | 'legacy-estimate' | 'legacy-unverified'
+  resultSettingsInferred?: boolean
   status: RallyStatus
   startMs: number | null
   stopMs: number | null
@@ -164,5 +166,6 @@ export type GpsState = {
   isStationary: boolean
   stationaryCandidateSinceMs: number | null
   stationaryReleaseFixes: number
+  stationaryReleasePoint?: GpsPoint | null
   error: string | null
 }

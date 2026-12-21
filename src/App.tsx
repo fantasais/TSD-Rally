@@ -20,7 +20,7 @@ import {
   zoneBasis
 } from './lib/tsd'
 import { ARCHIVE_KEY, GPS_KEY, archiveSession, loadJson, saveJson } from './lib/storage'
-import { finishSession, restoreSession, runIsActive, sessionResult, startSession, tcOdoAdjustment } from './lib/session'
+import { finishSession, restoreSession, resultNotice, runIsActive, sessionResult, startSession, tcOdoAdjustment } from './lib/session'
 import { gpsQuality } from './lib/gps'
 import SessionTools, { StorageStatus } from './SessionTools'
 import OfflineStatus from './OfflineStatus'
@@ -566,7 +566,7 @@ function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <div className="eyebrow">TSD RALLY V1.1.1</div>
+          <div className="eyebrow">TSD RALLY V1.1.2</div>
           <div className="brand">RALLY COMPUTER</div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -584,7 +584,7 @@ function App() {
       </nav>
 
       <StorageStatus />
-      <OfflineStatus active={activeRun} />
+      <OfflineStatus active={activeRun} quiet={screen === 'rally' && activeRun} />
       {session.status !== 'stopped' && quality !== 'LIVE' && <div className="warning-box" role="status">
         GPS {quality.toLowerCase()}. Distance and timing may be incomplete. <button className="small-button" onClick={retryGps}>RETRY GPS</button>
       </div>}
@@ -609,6 +609,7 @@ function App() {
 
       {screen === 'rally' && (
         <RallyScreen
+          resultWarning={resultNotice(session)}
           status={session.status}
           startMs={session.startMs}
           stopMs={session.stopMs}
@@ -661,9 +662,8 @@ function App() {
         const existing = loadJson<RallySession[]>(ARCHIVE_KEY, [])
         const merged = new Map([...existing, ...archives].map(run => [run.id ?? String(run.startMs), run]))
         if (!saveJson(ARCHIVE_KEY, [...merged.values()])) { alert('Could not restore the archive.'); return }
-        const closed = restored.status === 'idle' ? restored : finishSession(restored,
-          restored.rawBaselineKm + Math.max(0, (restored.finalResult?.distanceKm ?? 0) - restored.manualOffsetKm) / (restored.settingsSnapshot ?? nextSettings).calibrationFactor,
-          nextSettings, restored.stopMs ?? Date.now())
+        const closed = restored.status === 'idle' ? restored : restoreSession({ ...restored, status: 'stopped', stopMs: restored.stopMs ?? Date.now() }, nextSettings,
+          restored.rawBaselineKm + Math.max(0, (restored.finalResult?.distanceKm ?? 0) - restored.manualOffsetKm) / (restored.settingsSnapshot ?? nextSettings).calibrationFactor)
         setSettings(nextSettings)
         setSession(closed)
       }} />}
@@ -804,7 +804,7 @@ function SetupScreen({ startDisabled, settings, setSettings, errors, warnings, g
           toKm: from + 2,
           speedKph: 20,
           kind: 'zone',
-          zoneType: 'FZ',
+          zoneType: undefined,
           zoneBasis: 'speed',
           zoneDurationSeconds: 120
         }]
@@ -891,7 +891,7 @@ function SetupScreen({ startDisabled, settings, setSettings, errors, warnings, g
           <div className="zone-entry" id={`chart-entry-${segment.id}`} key={segment.id}>
             <div className="zone-entry-head">
               <div className="zone-title-row">
-                <strong>DZ/FZ</strong>
+                <label>ZONE TYPE<select aria-label={`Entry ${index + 1} zone type`} value={segment.zoneType ?? ''} onChange={e => updateSegment(segment.id, { zoneType: e.target.value === 'DZ' ? 'DZ' : e.target.value === 'FZ' ? 'FZ' : undefined })}><option value="">SELECT DZ / FZ</option><option value="DZ">DZ</option><option value="FZ">FZ</option></select></label>
               </div>
               <button className="delete-text-button" onClick={() => removeSector(segment.id)}>REMOVE</button>
             </div>
@@ -990,6 +990,7 @@ function SetupScreen({ startDisabled, settings, setSettings, errors, warnings, g
 }
 
 type RallyScreenProps = {
+  resultWarning: string | null
   status: RallySession['status']
   startMs: number | null
   stopMs: number | null
@@ -1077,6 +1078,7 @@ function RallyScreen(props: RallyScreenProps) {
         <section className="panel session-summary">
           <div className="eyebrow">SESSION COMPLETE</div>
           <h1>SESSION LOG</h1>
+          {props.resultWarning && <p className="warning-box" role="status">{props.resultWarning}</p>}
           <div className="summary-grid">
             <div><span>DISTANCE</span><strong>{rallyDistanceKm.toFixed(3)}</strong><small>km</small></div>
             <div><span>ELAPSED</span><strong>{formatElapsed(actualElapsedSeconds)}</strong></div>
@@ -1172,7 +1174,7 @@ function RallyScreen(props: RallyScreenProps) {
           <section className="rally-data-deck">
             <section className="target-card">
               <div>
-                <span>{inZone ? `DZ/FZ ${currentZoneBasis === 'time' ? 'TIME' : 'SPEED'}` : 'TARGET'}</span>
+                <span>{inZone ? `${currentSegment?.zoneType ?? 'ZONE ?'} ${currentZoneBasis === 'time' ? 'TIME' : 'SPEED'}` : 'TARGET'}</span>
                 {inZone && currentZoneBasis === 'time' ? (
                   <strong className="time-target">{formatDuration(currentSegment?.zoneDurationSeconds ?? 0)}</strong>
                 ) : (

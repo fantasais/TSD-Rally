@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useRegisterSW } from 'virtual:pwa-register/react'
 
-export default function OfflineStatus({ active }: { active: boolean }) {
+export default function OfflineStatus({ active, quiet = false }: { active: boolean; quiet?: boolean }) {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState(false)
   const { needRefresh: [needRefresh], updateServiceWorker } = useRegisterSW({
@@ -36,6 +36,7 @@ export default function OfflineStatus({ active }: { active: boolean }) {
     refresh()
     return () => { cancelled = true; window.clearInterval(timer); navigator.serviceWorker.removeEventListener('controllerchange', refresh) }
   }, [])
+  if (quiet && ready && !needRefresh) return null
   return <div className="offline-status" role="status">
     {ready ? 'OFFLINE READY' : error ? 'Offline installation unavailable — reconnect and reload before your rally.' : 'Installing offline files — stay online until OFFLINE READY.'}
     {needRefresh && <span> · Update available. {active ? 'Finish this run to update.' : <button className="small-button" onClick={() => void updateServiceWorker(true)}>UPDATE APP</button>}</span>}
