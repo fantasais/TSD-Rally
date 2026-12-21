@@ -6,8 +6,8 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
-      injectRegister: 'auto',
+      registerType: 'prompt',
+      injectRegister: false,
       // OCR resources are copied into public/ocr before every build. Workbox
       // scans the final dist folder below and precaches them for flight-mode use.
       manifest: {
@@ -29,6 +29,7 @@ export default defineConfig({
         ]
       },
       workbox: {
+        clientsClaim: true,
         navigateFallback: '/index.html',
         globPatterns: ['**/*.{js,mjs,css,html,png,svg,ico,wasm,gz}'],
         // Tesseract core/language files are larger than Workbox's 2 MiB default.

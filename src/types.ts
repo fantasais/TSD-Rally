@@ -82,6 +82,7 @@ export type TcLog = {
   correctionLat?: number | null
   correctionLon?: number | null
   odoCorrectionSource?: TcOdoCorrectionSource | null
+  liveOdoAdjustmentKm?: number
 }
 
 export type SftcLog = {
@@ -99,6 +100,9 @@ export type SftcLog = {
 }
 
 export type RallySession = {
+  id?: string
+  settingsSnapshot?: RallySettings
+  finalResult?: RallyResult
   status: RallyStatus
   startMs: number | null
   stopMs: number | null
@@ -114,6 +118,13 @@ export type RallySession = {
   eventLogs?: RallyEventLog[]
 }
 
+export type RallyResult = {
+  distanceKm: number
+  actualElapsedSeconds: number
+  idealElapsedSeconds: number
+  deltaSeconds: number
+}
+
 export type GpsPoint = {
   lat: number
   lon: number
@@ -123,6 +134,7 @@ export type GpsPoint = {
 }
 
 export type GpsOdoSample = {
+  trackingSegment?: number
   timestampMs: number
   rawDistanceKm: number
   accuracyM: number
@@ -137,6 +149,9 @@ export type GpsOdoEstimate = GpsOdoSample & {
 }
 
 export type GpsState = {
+  lastReceivedFixMs?: number | null
+  trackingSegment?: number
+  distanceUncertain?: boolean
   enabled: boolean
   rawDistanceKm: number
   lastAcceptedPoint: GpsPoint | null

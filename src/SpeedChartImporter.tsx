@@ -1,24 +1,14 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createWorker, OEM, PSM } from 'tesseract.js'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type { SpeedSector } from './types'
 import { validateSectorWarnings } from './lib/tsd'
+import { boundedJob } from './lib/asyncJob'
+import { cleanNumericText, parseDurationText, dedupeAndAnnotate } from './lib/chartImport'
+import type { LocalOcrMode, LocalOcrRow, ConfidenceLabel } from './lib/chartImport'
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl
-
-type LocalOcrMode = 'speed' | 'time' | 'zone_speed' | 'zone_time'
-type ConfidenceLabel = 'high' | 'medium' | 'low'
-
-type LocalOcrRow = {
-  fromKm: number
-  toKm: number
-  mode: LocalOcrMode
-  speedKph: number
-  durationSeconds: number
-  confidence: ConfidenceLabel
-  note: string
-}
 
 type ProgressCallback = (progress: number, status: string) => void
 
@@ -64,6 +54,8 @@ type WorkingRow = LocalOcrRow & {
 
 type ImageVariant = 'grey' | 'binary'
 
+type ImportJob = { controller: AbortController; failure: Promise<never>; fail: (reason: Error) => void }
+let activeImport: ImportJob | null = null
 let activeProgress: ProgressCallback | null = null
 let activeWorkerError: ((error: unknown) => void) | null = null
 let workerPromise: ReturnType<typeof createWorker> | null = null
@@ -86,23 +78,19 @@ function errorText(error: unknown) {
   return 'Unknown OCR engine error'
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error(message)), timeoutMs)
-    promise.then(
-      (value) => {
-        window.clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        window.clearTimeout(timer)
-        reject(error)
-      }
-    )
-  })
+function withTimeout<T>(promise: Promise<T>, timeoutMs = 30_000, message = 'OCR operation timed out. Retake the photo or enter this row manually.'): Promise<T> {
+  if (!activeImport) return Promise.reject(new Error('Import is no longer active.'))
+  return boundedJob(Promise.race([promise, activeImport.failure]), activeImport.controller.signal, timeoutMs, message)
+}
+
+function disposeWorker() {
+  const pending = workerPromise
+  workerPromise = null
+  if (pending) void pending.then(worker => worker.terminate()).catch(() => undefined)
 }
 
 function getWorker() {
+  const owner = activeImport
   if (!workerPromise) {
     activeProgress?.(0.08, 'Loading offline OCR engine')
     workerPromise = createWorker('eng', OEM.LSTM_ONLY, {
@@ -117,19 +105,21 @@ function getWorker() {
         )
       },
       errorHandler: (error) => {
-        activeWorkerError?.(error)
+        if (activeImport === owner) activeWorkerError?.(error)
+        owner?.fail(new Error(`OCR engine error: ${errorText(error)}`))
       }
     })
       .then(async (worker) => {
-        await worker.setParameters({
+        if (owner !== activeImport || owner?.controller.signal.aborted) { await worker.terminate(); throw new DOMException('Import cancelled.', 'AbortError') }
+        await withTimeout(worker.setParameters({
           tessedit_pageseg_mode: PSM.SPARSE_TEXT,
           preserve_interword_spaces: '1',
           user_defined_dpi: '300'
-        })
+        }))
         return worker
       })
       .catch((error) => {
-        workerPromise = null
+        if (activeImport === owner) workerPromise = null
         throw error
       })
   }
@@ -158,9 +148,9 @@ function loadImage(file: File): Promise<HTMLImageElement> {
  * The whole photo is normalised once; targeted row/cell retries reuse this canvas.
  */
 async function prepareImage(file: File): Promise<HTMLCanvasElement> {
-  const image = await loadImage(file)
+  const image = await withTimeout(loadImage(file))
   const targetWidth = Math.max(1800, Math.min(2200, image.naturalWidth))
-  const scale = targetWidth / image.naturalWidth
+  const scale = Math.min(targetWidth / image.naturalWidth, 5000 / image.naturalHeight, Math.sqrt(8_000_000 / (image.naturalWidth * image.naturalHeight)))
   const width = Math.max(1, Math.round(image.naturalWidth * scale))
   const height = Math.max(1, Math.round(image.naturalHeight * scale))
 
@@ -191,8 +181,12 @@ async function prepareImage(file: File): Promise<HTMLCanvasElement> {
     return 255
   }
 
-  const low = percentile(0.04)
-  const high = Math.max(low + 35, percentile(0.97))
+  const lower = percentile(0.04)
+  const upper = percentile(0.97)
+  // Sparse charts often have >96% white pixels. In that case both percentiles
+  // are white; stretching that zero-width range would turn the whole page black.
+  const low = upper - lower < 35 ? 0 : lower
+  const high = upper - lower < 35 ? 255 : upper
   const range = Math.max(1, high - low)
 
   for (let i = 0; i < pixels.length; i += 4) {
@@ -216,13 +210,6 @@ function median(values: number[]) {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
 }
 
-function cleanNumericText(value: string) {
-  return value
-    .toUpperCase()
-    .replace(/[OQ]/g, '0')
-    .replace(/,/g, '.')
-}
-
 function parseNumber(value: string): number | null {
   const cleaned = cleanNumericText(value)
   const matches = cleaned.match(/\d+(?:\.\d+)?/g)
@@ -243,28 +230,6 @@ function normalizeSpeed(number: number) {
   return number
 }
 
-function parseDurationText(value: string): number | null {
-  const upper = cleanNumericText(value)
-
-  const colon = /(\d+)\s*:\s*(\d{1,2})/.exec(upper)
-  if (colon) {
-    const minutes = Number(colon[1])
-    const seconds = Number(colon[2])
-    if (Number.isFinite(minutes) && seconds >= 0 && seconds <= 59) return minutes * 60 + seconds
-  }
-
-  const minutesMatch = /(\d+)\s*(?:MIN|M1N|MINS|MINUTE|MINUTES)/.exec(upper)
-  if (!minutesMatch) return null
-
-  const minutes = Number(minutesMatch[1])
-  const afterMinutes = upper.slice((minutesMatch.index ?? 0) + minutesMatch[0].length)
-  const secondsMatch = /(\d{1,2})\s*(?:SEC|SECS|SECOND|SECONDS)?/.exec(afterMinutes)
-  const seconds = secondsMatch ? Number(secondsMatch[1]) : 0
-
-  if (!Number.isFinite(minutes) || !Number.isFinite(seconds) || seconds < 0 || seconds > 59) return null
-  return minutes * 60 + seconds
-}
-
 function parseSpeedOrTime(value: string) {
   const durationSeconds = parseDurationText(value)
   if (durationSeconds !== null) {
@@ -275,12 +240,14 @@ function parseSpeedOrTime(value: string) {
     }
   }
 
+  if (/MIN|SEC|:/.test(cleanNumericText(value))) return null
   const number = parseNumber(value)
   if (number === null) return null
 
   return {
     mode: 'speed' as const,
     speedKph: normalizeSpeed(number),
+    repaired: normalizeSpeed(number) !== number,
     durationSeconds: 0
   }
 }
@@ -294,16 +261,6 @@ function isTimedMode(mode: LocalOcrMode) {
  * charts. An isolated time row inside an otherwise speed-based chart keeps the existing
  * DZ/FZ fixed-time interpretation.
  */
-function classifyTimedChartRows(rows: LocalOcrRow[]) {
-  const timeRows = rows.filter((row) => row.mode === 'time').length
-  const speedRows = rows.filter((row) => row.mode === 'speed' || row.mode === 'zone_speed').length
-  const isTimeChart = timeRows > 0 && timeRows >= speedRows
-
-  return rows.map((row) => row.mode === 'time' && !isTimeChart
-    ? { ...row, mode: 'zone_time' as const, note: row.note || 'Fixed-time row in speed chart' }
-    : row)
-}
-
 function derivedSpeedKph(fromKm: number, toKm: number, durationSeconds: number) {
   const distanceKm = Math.max(0, toKm - fromKm)
   return durationSeconds > 0 ? (distanceKm / durationSeconds) * 3600 : 0
@@ -607,7 +564,7 @@ function readingFromWords(words: FlatWord[]): CellReading<number> {
 function speedReadingFromWords(words: FlatWord[]) {
   const text = words.map((word) => word.text).join(' ')
   const value = parseSpeedOrTime(text)
-  const confidence = words.length ? words.reduce((sum, word) => sum + word.confidence, 0) / words.length : 0
+  const confidence = value && 'repaired' in value && value.repaired ? 0 : (words.length ? words.reduce((sum, word) => sum + word.confidence, 0) / words.length : 0)
   return { value, confidence, text }
 }
 
@@ -740,6 +697,7 @@ function estimateRowCenters(words: FlatWord[], geometry: HeaderGeometry, canvas:
 
   let clusters = clusterRows(dataWords, Math.max(10, geometry.typicalHeight * 0.82))
     .filter((row) => row.words.some((word) => parseNumber(word.text) !== null))
+  if (clusters.length === 1) return { centers: [clusters[0].y], spacing: geometry.typicalHeight * 2 }
   if (clusters.length < 2) return { centers: [] as number[], spacing: 0 }
 
   const rawDiffs = clusters.slice(1)
@@ -854,13 +812,13 @@ async function recognizeText(
   psm: PSM,
   whitelist: string
 ) {
-  await worker.setParameters({
+  await withTimeout(worker.setParameters({
     tessedit_pageseg_mode: psm,
     tessedit_char_whitelist: whitelist,
     preserve_interword_spaces: '1',
     user_defined_dpi: '300'
-  })
-  const result = await worker.recognize(image, undefined, { text: true, blocks: false })
+  }))
+  const result = await withTimeout(worker.recognize(image, undefined, { text: true, blocks: false }))
   return {
     text: result.data.text?.trim() ?? '',
     confidence: Number.isFinite(result.data.confidence) ? result.data.confidence : 0
@@ -1064,80 +1022,9 @@ async function reconcileContinuity(
 }
 
 function rowsFromText(text: string): LocalOcrRow[] {
-  const parsed: LocalOcrRow[] = []
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = cleanNumericText(rawLine)
-    const numericTokens = line.match(/\d+(?:\.\d+)?/g)?.map(Number).filter(Number.isFinite) ?? []
-    if (numericTokens.length < 3) continue
-
-    const durationSeconds = parseDurationText(line)
-    const minimumWithSerial = durationSeconds !== null ? 5 : 4
-    let values = numericTokens
-    if (numericTokens.length >= minimumWithSerial && Number.isInteger(numericTokens[0]) && numericTokens[0] >= 0 && numericTokens[0] <= 9999) {
-      values = numericTokens.slice(1)
-    }
-    if (values.length < 3) continue
-
-    const [fromKm, toKm, third] = values
-    parsed.push({
-      fromKm,
-      toKm,
-      mode: durationSeconds !== null ? 'time' : 'speed',
-      speedKph: durationSeconds !== null ? 0 : normalizeSpeed(third),
-      durationSeconds: durationSeconds ?? 0,
-      confidence: 'low',
-      note: 'Fallback OCR text: verify this row'
-    })
-  }
-
-  return parsed
+  return text.split(/\r?\n/).map(parseStructuredPdfLine).filter((row): row is LocalOcrRow => row !== null)
+    .map(row => ({ ...row, confidence: 'low', note: 'Fallback OCR text: verify this row' }))
 }
-
-function dedupeAndAnnotate(rows: LocalOcrRow[]) {
-  const unique: LocalOcrRow[] = []
-  // Do not discard a row merely because END <= START. The source sheet itself may
-  // contain an error and the review screen must expose it rather than hide it.
-  for (const row of rows) {
-    const duplicate = unique.some((candidate) =>
-      Number.isFinite(candidate.fromKm) && Number.isFinite(row.fromKm) &&
-      Number.isFinite(candidate.toKm) && Number.isFinite(row.toKm) &&
-      Math.abs(candidate.fromKm - row.fromKm) < 0.001 &&
-      Math.abs(candidate.toKm - row.toKm) < 0.001
-    )
-    if (!duplicate) unique.push({ ...row })
-  }
-
-  unique.forEach((row, index) => {
-    if (!Number.isFinite(row.fromKm) || !Number.isFinite(row.toKm)) {
-      row.confidence = 'low'
-      row.note = row.note || 'START / END ODO needs check'
-      return
-    }
-
-    if (row.toKm <= row.fromKm) {
-      row.confidence = 'low'
-      row.note = row.note || 'END ODO is not greater than START ODO'
-    }
-
-    if (index === 0) {
-      if (Math.abs(row.fromKm) > 0.001) {
-        row.confidence = 'low'
-        row.note = row.note || 'First row does not start at 0.000 km'
-      }
-      return
-    }
-
-    const previous = unique[index - 1]
-    if (Number.isFinite(previous.toKm) && Math.abs(previous.toKm - row.fromKm) > 0.001) {
-      row.confidence = 'low'
-      row.note = row.note || `Check continuity: previous END ${previous.toKm.toFixed(3)} → START ${row.fromKm.toFixed(3)}`
-    }
-  })
-
-  return classifyTimedChartRows(unique)
-}
-
 
 type PdfTextPiece = { text: string; x: number; y: number }
 
@@ -1189,8 +1076,8 @@ function parseStructuredPdfLine(line: string): LocalOcrRow | null {
     mode: 'speed',
     speedKph: normalizeSpeed(speed),
     durationSeconds: 0,
-    confidence: 'high',
-    note: 'PDF text'
+    confidence: normalizeSpeed(speed) === speed ? 'high' : 'low',
+    note: normalizeSpeed(speed) === speed ? 'PDF text' : 'Decimal point inferred in speed. Verify against the original.'
   }
 }
 
@@ -1226,61 +1113,55 @@ async function canvasToPngFile(canvas: HTMLCanvasElement, name: string) {
 }
 
 async function recognizeSpeedChartPdf(file: File, onProgress?: ProgressCallback): Promise<LocalOcrRow[]> {
-  onProgress?.(0.02, 'PDF selected')
-  const data = new Uint8Array(await file.arrayBuffer())
-  const pdfDocument = await getDocument({ data }).promise
-  const textRows: LocalOcrRow[] = []
-
-  for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
-    onProgress?.(0.04 + (pageNumber - 1) / Math.max(1, pdfDocument.numPages) * 0.42, `Reading PDF page ${pageNumber}`)
-    const page = await pdfDocument.getPage(pageNumber)
-    const content = await page.getTextContent()
-    const lines = linesFromPdfTextItems(content.items as any[])
-    for (const line of lines) {
-      const row = parseStructuredPdfLine(line)
-      if (row) textRows.push(row)
+  const owner = activeImport
+  if (!owner) throw new Error('Import is no longer active.')
+  const task = getDocument({ data: new Uint8Array(await file.arrayBuffer()) })
+  const cancel = () => { void task.destroy().catch(() => undefined) }
+  owner.controller.signal.addEventListener('abort', cancel, { once: true })
+  const rows: LocalOcrRow[] = []
+  try {
+    const pdf = await withTimeout(task.promise)
+    if (pdf.numPages > 40) throw new Error('Import at most 40 chart pages at a time.')
+    for (let number = 1; number <= pdf.numPages; number++) {
+      onProgress?.((number - 1) / pdf.numPages, 'Reading PDF page ' + number)
+      const page = await withTimeout(pdf.getPage(number))
+      const content = await withTimeout(page.getTextContent())
+      const textRows = linesFromPdfTextItems(content.items as any[]).map(parseStructuredPdfLine).filter((row): row is LocalOcrRow => row !== null)
+      if (textRows.length) rows.push(...textRows)
+      else {
+        // Choose text extraction or OCR for each page, including hybrid PDFs.
+        const rawViewport = page.getViewport({ scale: 1 })
+        const scale = Math.min(2.4, 2400 / rawViewport.width, 5000 / rawViewport.height, Math.sqrt(8_000_000 / (rawViewport.width * rawViewport.height)))
+        const viewport = page.getViewport({ scale })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height)
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })
+        if (!ctx) throw new Error('PDF rendering is unavailable.')
+        await withTimeout(page.render({ canvasContext: ctx, viewport } as any).promise)
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        let dark = 0
+        for (let i = 0; i < pixels.length; i += 16) if (pixels[i] < 210 || pixels[i + 1] < 210 || pixels[i + 2] < 210) dark++
+        const blank = dark < pixels.length / 16 * 0.0001
+        if (!blank) {
+          try {
+            const image = await canvasToPngFile(canvas, file.name + '-page-' + number + '.png')
+            rows.push(...await recognizeSpeedChartPhoto(image, (progress, status) => onProgress?.((number - 1 + progress) / pdf.numPages, 'Page ' + number + ': ' + status)))
+          } catch (error) {
+            if (owner.controller.signal.aborted) throw error
+            throw new Error('PDF page ' + number + ' could not be read: ' + errorText(error) + '. Import its chart separately or enter it manually; no partial chart has been loaded.')
+          }
+        }
+        canvas.width = 0; canvas.height = 0
+      }
+      page.cleanup()
     }
-  }
-
-  if (textRows.length >= 2) {
-    onProgress?.(0.96, `Parsed ${textRows.length} PDF rows`)
-    const resolved = dedupeAndAnnotate(textRows)
+    if (!rows.length) throw new Error('No chart rows were found in the PDF.')
     onProgress?.(1, 'Ready to review')
-    return resolved
+    return dedupeAndAnnotate(rows)
+  } finally {
+    owner.controller.signal.removeEventListener('abort', cancel)
+    await task.destroy().catch(() => undefined)
   }
-
-  // Scanned PDFs may contain no usable text layer. Render each page and reuse
-  // the same local OCR engine already used for photographs.
-  const ocrRows: LocalOcrRow[] = []
-  for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
-    onProgress?.(0.08 + (pageNumber - 1) / Math.max(1, pdfDocument.numPages) * 0.82, `OCR PDF page ${pageNumber}`)
-    const page = await pdfDocument.getPage(pageNumber)
-    const viewport = page.getViewport({ scale: 2.4 })
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.ceil(viewport.width)
-    canvas.height = Math.ceil(viewport.height)
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('PDF rendering is not available on this device.')
-    await page.render({ canvasContext: ctx, viewport } as any).promise
-    const imageFile = await canvasToPngFile(canvas, `${file.name}-page-${pageNumber}.png`)
-    try {
-      const pageRows = await recognizeSpeedChartPhoto(imageFile, (progress, status) => {
-        const pageBase = (pageNumber - 1) / Math.max(1, pdfDocument.numPages)
-        const combined = 0.08 + (pageBase + progress / Math.max(1, pdfDocument.numPages)) * 0.82
-        onProgress?.(combined, status)
-      })
-      ocrRows.push(...pageRows)
-    } catch {
-      // Rally PDFs often include blank continuation pages. A page with no usable
-      // rows is not a document failure; keep scanning the remaining pages.
-      onProgress?.(0.08 + pageNumber / Math.max(1, pdfDocument.numPages) * 0.82, `Skipped blank/unreadable PDF page ${pageNumber}`)
-    }
-  }
-
-  const resolved = dedupeAndAnnotate(ocrRows)
-  if (!resolved.length) throw new Error('No usable chart rows were found in the PDF.')
-  onProgress?.(1, 'Ready to review')
-  return resolved
 }
 
 async function recognizeSpeedChartPhoto(file: File, onProgress?: ProgressCallback): Promise<LocalOcrRow[]> {
@@ -1308,12 +1189,12 @@ async function recognizeSpeedChartPhoto(file: File, onProgress?: ProgressCallbac
       'Local OCR engine did not start within 30 seconds. Open the app once while online so the offline OCR assets can finish installing, then try again.'
     )
 
-    await worker.setParameters({
+    await withTimeout(worker.setParameters({
       tessedit_pageseg_mode: PSM.SPARSE_TEXT,
       tessedit_char_whitelist: '',
       preserve_interword_spaces: '1',
       user_defined_dpi: '300'
-    })
+    }))
 
     setWorkerProgressPhase(0.18, 0.34)
     activeProgress?.(0.18, 'Mapping chart')
@@ -1419,6 +1300,7 @@ async function recognizeSpeedChartPhoto(file: File, onProgress?: ProgressCallbac
 }
 
 type ReviewRow = LocalOcrRow & {
+  reviewed: boolean
   id: string
   source?: 'ocr' | 'pdf' | 'manual'
 }
@@ -1455,16 +1337,16 @@ function hardIssues(rows: ReviewRow[]): string[] {
 
   ordered.forEach((row, index) => {
     const n = index + 1
-    if (!Number.isFinite(row.fromKm) || !Number.isFinite(row.toKm) || row.toKm <= row.fromKm) {
+    if (!Number.isFinite(row.fromKm) || !Number.isFinite(row.toKm) || row.toKm <= row.fromKm || row.fromKm < 0) {
       issues.push(`Row ${n}: check START / END ODO.`)
     }
-    if ((row.mode === 'speed' || row.mode === 'zone_speed') && !(row.speedKph > 0)) {
+    if ((row.mode === 'speed' || row.mode === 'zone_speed') && (!Number.isFinite(row.speedKph) || !(row.speedKph > 0))) {
       issues.push(`Row ${n}: check speed.`)
     }
-    if (row.mode === 'time' && !(row.durationSeconds > 0)) {
+    if (row.mode === 'time' && (!Number.isFinite(row.durationSeconds) || !(row.durationSeconds > 0))) {
       issues.push(`Row ${n}: check segment time.`)
     }
-    if (row.mode === 'zone_time' && !(row.durationSeconds > 0)) {
+    if (row.mode === 'zone_time' && (!Number.isFinite(row.durationSeconds) || !(row.durationSeconds > 0))) {
       issues.push(`Row ${n}: check zone time.`)
     }
     if (index > 0) {
@@ -1535,6 +1417,14 @@ function progressText(status: string, progress: number) {
 
 export default function SpeedChartImporter({ onLoad }: Props) {
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const controllerRef = useRef<AbortController | null>(null)
+  const sourceRef = useRef<string | null>(null)
+  const [sourceUrl, setSourceUrl] = useState('')
+  const [sourceIsPdf, setSourceIsPdf] = useState(false)
+  useEffect(() => () => {
+    controllerRef.current?.abort()
+    if (sourceRef.current) URL.revokeObjectURL(sourceRef.current)
+  }, [])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [fileName, setFileName] = useState('')
@@ -1544,10 +1434,24 @@ export default function SpeedChartImporter({ onLoad }: Props) {
 
   const issues = useMemo(() => rows ? hardIssues(rows) : [], [rows])
   const warnings = useMemo(() => rows && issues.length === 0 ? validateSectorWarnings(toSectors(rows)) : [], [rows, issues.length])
-  const needsCheckCount = rows?.filter((row) => row.confidence !== 'high').length ?? 0
+  const needsCheckCount = rows?.filter((row) => !row.reviewed).length ?? 0
   const reviewReady = Boolean(rows && issues.length === 0 && needsCheckCount === 0)
 
   const scan = async (file: File) => {
+    if (activeImport) { setError('The previous import is still closing. Try again in a moment.'); return }
+    if (file.size > 20 * 1024 * 1024) { setError('Choose a file smaller than 20 MB.'); return }
+    const controller = new AbortController()
+    controllerRef.current = controller
+    let fail!: (reason: Error) => void
+    const failure = new Promise<never>((_, reject) => { fail = reject })
+    void failure.catch(() => undefined)
+    const job: ImportJob = { controller, failure, fail }
+    activeImport = job
+    const budget = window.setTimeout(() => { controller.abort(new Error('Import exceeded three minutes. Try fewer pages or enter rows manually.')); disposeWorker() }, 180_000)
+    if (sourceRef.current) URL.revokeObjectURL(sourceRef.current)
+    sourceRef.current = URL.createObjectURL(file)
+    setSourceUrl(sourceRef.current)
+    setSourceIsPdf(file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))
     const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
     setBusy(true)
     setError(null)
@@ -1567,18 +1471,24 @@ export default function SpeedChartImporter({ onLoad }: Props) {
             setStatus(nextStatus)
           })
 
+      if (controller.signal.aborted) return
       setRows(parsed.map((row) => ({
+        reviewed: false,
         ...row,
         id: crypto.randomUUID(),
         source: isPdf ? 'pdf' as const : 'ocr' as const
       })))
     } catch (scanError) {
+      if (controller.signal.aborted && !(controller.signal.reason instanceof Error && controller.signal.reason.name !== 'AbortError')) return
       const message = scanError instanceof Error ? scanError.message : 'Could not interpret the speed chart.'
       setStatus('Import failed')
       setProgress(0)
       setError(message)
     } finally {
-      setBusy(false)
+      window.clearTimeout(budget)
+      disposeWorker()
+      if (activeImport === job) activeImport = null
+      if (controllerRef.current === controller) { controllerRef.current = null; setBusy(false) }
     }
   }
 
@@ -1615,6 +1525,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
         speedKph: 0,
         durationSeconds: 0,
         confidence: 'high',
+        reviewed: false,
         note: 'Manual row',
         source: 'manual'
       }]
@@ -1650,6 +1561,9 @@ export default function SpeedChartImporter({ onLoad }: Props) {
       </div>
 
       {fileName && <div className="ocr-file-name">{fileName}</div>}
+      {sourceUrl && <details><summary>VIEW ORIGINAL</summary>{sourceIsPdf
+        ? <a href={sourceUrl} target="_blank" rel="noreferrer">Open original PDF</a>
+        : <img className="ocr-source-image" src={sourceUrl} alt="Original chart for verification" />}</details>}
 
       {busy && (
         <div className="ocr-progress-wrap">
@@ -1657,6 +1571,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
             <div className="ocr-progress-fill" style={{ width: `${Math.max(3, Math.round(progress * 100))}%` }} />
           </div>
           <div className="ocr-progress-text">{progressText(status, progress)}</div>
+          <button className="secondary-button" onClick={() => { controllerRef.current?.abort(); disposeWorker() }}>CANCEL IMPORT</button>
         </div>
       )}
 
@@ -1685,12 +1600,12 @@ export default function SpeedChartImporter({ onLoad }: Props) {
               {rows.map((row, index) => {
                 const minutes = Math.floor(Math.max(0, row.durationSeconds) / 60)
                 const seconds = Math.max(0, row.durationSeconds) % 60
-                const needsCheck = row.confidence !== 'high'
+                const needsCheck = !row.reviewed
                 const previous = index > 0 ? rows[index - 1] : null
                 const fromIssue = !Number.isFinite(row.fromKm) ||
                   (index === 0 ? Math.abs(row.fromKm) > 0.001 : Boolean(previous && Math.abs(previous.toKm - row.fromKm) > 0.001))
                 const toIssue = !Number.isFinite(row.toKm) || !(row.toKm > row.fromKm)
-                const valueIssue = isTimedMode(row.mode) ? !(row.durationSeconds > 0) : !(row.speedKph > 0)
+                const valueIssue = isTimedMode(row.mode) ? (!Number.isFinite(row.durationSeconds) || !(row.durationSeconds > 0)) : !(row.speedKph > 0)
 
                 return (
                   <div
@@ -1701,6 +1616,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                     <div className="ocr-row-number">
                       <strong>{String(index + 1).padStart(2, '0')}</strong>
                       {needsCheck && <span>CHECK</span>}
+                      <label className="ocr-reviewed"><input type="checkbox" aria-label={`Verified row ${index + 1}`} checked={row.reviewed} disabled={!rowIsComplete(row)} onChange={e => update(row.id, { reviewed: e.target.checked })} /> VERIFIED</label>
                     </div>
 
                     <input
@@ -1710,7 +1626,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                       type="number"
                       step="0.001"
                       value={row.fromKm}
-                      onChange={(e) => update(row.id, { fromKm: Number(e.target.value), confidence: 'high', note: row.source === 'manual' ? 'Manual row' : '' })}
+                      onChange={(e) => update(row.id, { fromKm: Number(e.target.value), reviewed: false })}
                       onBlur={() => settleRow(row.id)}
                     />
 
@@ -1721,7 +1637,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                       type="number"
                       step="0.001"
                       value={row.toKm}
-                      onChange={(e) => update(row.id, { toKm: Number(e.target.value), confidence: 'high', note: row.source === 'manual' ? 'Manual row' : '' })}
+                      onChange={(e) => update(row.id, { toKm: Number(e.target.value), reviewed: false })}
                       onBlur={() => settleRow(row.id)}
                     />
 
@@ -1735,8 +1651,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                           value={minutes}
                           onChange={(e) => update(row.id, {
                             durationSeconds: Math.max(0, Number(e.target.value)) * 60 + seconds,
-                            confidence: 'high',
-                            note: row.source === 'manual' ? 'Manual row' : ''
+                            reviewed: false
                           })}
                           onBlur={() => settleRow(row.id)}
                         />
@@ -1750,8 +1665,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                           value={seconds}
                           onChange={(e) => update(row.id, {
                             durationSeconds: minutes * 60 + Math.max(0, Math.min(59, Number(e.target.value))),
-                            confidence: 'high',
-                            note: row.source === 'manual' ? 'Manual row' : ''
+                            reviewed: false
                           })}
                           onBlur={() => settleRow(row.id)}
                         />
@@ -1767,7 +1681,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                         type="number"
                         step="0.1"
                         value={row.speedKph}
-                        onChange={(e) => update(row.id, { speedKph: Number(e.target.value), confidence: 'high', note: row.source === 'manual' ? 'Manual row' : '' })}
+                        onChange={(e) => update(row.id, { speedKph: Number(e.target.value), reviewed: false })}
                         onBlur={() => settleRow(row.id)}
                       />
                     )}
@@ -1776,7 +1690,7 @@ export default function SpeedChartImporter({ onLoad }: Props) {
                       aria-label={`Row ${index + 1} type`}
                       value={row.mode}
                       onChange={(e) => {
-                        update(row.id, { mode: e.target.value as LocalOcrMode, confidence: 'high', note: row.source === 'manual' ? 'Manual row' : '' })
+                        update(row.id, { mode: e.target.value as LocalOcrMode, reviewed: false })
                         window.requestAnimationFrame(() => settleRow(row.id))
                       }}
                     >
@@ -1811,10 +1725,11 @@ export default function SpeedChartImporter({ onLoad }: Props) {
             </div>
           )}
 
+          <label><input type="checkbox" aria-label="I checked every row against the original" checked={needsCheckCount === 0} disabled={issues.length > 0} onChange={e => setRows(current => current?.map(row => ({ ...row, reviewed: e.target.checked })) ?? null)} /> I checked every row against the original, including SPEED / TIME and TYPE.</label>
           <div className="launch-row ocr-review-actions">
             <button
               className="primary-button"
-              disabled={issues.length > 0}
+              disabled={!reviewReady}
               onClick={() => {
                 onLoad(toSectors(rows))
                 setRows(null)

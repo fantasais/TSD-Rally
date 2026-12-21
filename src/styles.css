@@ -478,6 +478,18 @@ button {
 }
 .next-main b { grid-column: -2 / -1; }
 .sftc-button:disabled { opacity: .38; }
+button:disabled { opacity: .4; cursor: not-allowed; }
+.offline-status { padding: 8px 12px; color: var(--muted); font-size: 11px; }
+.session-tools { margin: 14px; }
+.session-tools details { margin-top: 14px; font-size: 12px; }
+.ocr-source-image { max-width: 100%; max-height: 60vh; object-fit: contain; }
+.ocr-reviewed { display: block; font-size: 8px; color: var(--green); }
+.ocr-reviewed input, .ocr-review > label input { width: 17px; min-height: 17px; height: 17px; padding: 0; margin: 0; }
+.ocr-review > label { display: flex; align-items: flex-start; font-size: 11px; }
+.ocr-review > label input { flex-shrink: 0; }
+.content { grid-template-columns: minmax(0, 1fr); }
+.content > *, .panel, .ocr-importer, .ocr-review, .ocr-table-wrap { min-width: 0; }
+.ocr-table-wrap { max-width: 100%; }
 
 /* V0.5 chart-source expansion: native segment-time rows + PDF import */
 .time-add {

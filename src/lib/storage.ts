@@ -1,105 +1,70 @@
-// src/lib/storage.ts
-/** 
- * Storage Layer for TSD Rally
- * CRITICAL FIX: Separates Session State from Setup Data
- * - SESSION_KEY: Active session state (history, logs, odo)
- * - SETUP_KEY: Speed chart/setup data (safe to edit)
- */
+import type { RallySession, RallySettings } from '../types'
+import { isSession, isSettings, validateStoredValue } from './validation.ts'
 
-export const SESSION_KEY = 'tsd:session:v02' 
-export const SETUP_KEY = 'tsd:setup:v01'       
-export const TC_LOGS_KEY = 'tsd:tc-logs:v01'    
-export const HISTORY_WINDOW_MS = 15 * 60 * 1000
-
-// Critical for preventing "Setup erasing active run"
-export async function getSessionId(): Promise<string | null> {
-  try {
-    const idKey = 'tsd:sessionId:v01'
-    const rawId = localStorage.getItem(idKey)
-    return rawId ? JSON.parse(rawId) : null
-  } catch {
-    return null
-  }
+export const SESSION_KEY = 'tsd:session:v03'
+export const SETTINGS_KEY = 'tsd:settings:v03'
+export const GPS_KEY = 'tsd:gps:v01'
+export const HISTORY_KEY = 'tsd:gps-history:v01'
+export const ARCHIVE_KEY = 'tsd:archives:v01'
+let issue: string | null = null
+let writeIssue = false
+const failedWrites = new Set<string>()
+const listeners = new Set<() => void>()
+export const getStorageIssue = () => issue
+export function subscribeStorageIssue(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener) } }
+function report(message: string | null, isWrite = false) {
+  issue = message; writeIssue = isWrite
+  for (const listener of listeners) listener()
 }
 
-export async function setSessionId(id: string): Promise<void> {
-  localStorage.setItem('tsd:sessionId:v01', JSON.stringify(id))
-}
-
-/**
- * Saves entire session object (history, logs, odo state).
- * Does NOT touch Setup or Chart data.
- */
-export async function saveSession(sessionData: any): Promise<void> {
-  try {
-    const sessionId = await getSessionId()
-    if (!sessionId) return
-    
-    localStorage.setItem(SESSION_KEY, JSON.stringify({
-      ...sessionData,
-      sessionId: sessionId,
-      updatedAt: Date.now()
-    }))
-  } catch (error) {
-    console.error('TSD Storage Error:', error)
-  }
-}
-
-/**
- * Loads active session object from storage.
- */
-export async function loadSession(): Promise<any | null> {
-  try {
-    const sessionId = await getSessionId()
-    if (!sessionId) return null
-    
-    const data = localStorage.getItem(SESSION_KEY)
-    return data ? JSON.parse(data) : null
-  } catch (error) {
-    console.error('TSD Session Load Error:', error)
-    return null
-  }
-}
-
-// Helper for raw GPS history
-export const HISTORY_KEY = 'tsd:gps-history:v01' 
-
-/**
- * Loads raw GPS history safely
- */
 export function loadJson<T>(key: string, fallback: T): T {
+  let raw: string | null = null
   try {
-    const raw = localStorage.getItem(key)
-    return raw ? (JSON.parse(raw) as T) : fallback
+    raw = localStorage.getItem(key)
+    if (!raw) return fallback
+    const value: unknown = JSON.parse(raw)
+    if (!validateStoredValue(key, value)) throw new Error('Invalid saved data')
+    return value as T
   } catch {
+    if (raw) {
+      try { localStorage.setItem(`${key}:recovery`, raw) } catch { /* Keep the original key intact until a replacement can be saved. */ }
+      report('Saved data could not be restored. A recovery copy was kept where storage allows. Export a backup before resetting.')
+    } else report('Device storage is unavailable. Keep this app open and export your run before closing it.', true)
     return fallback
   }
 }
 
-/**
- * Saves raw GPS history safely
- */
-export function saveJson<T>(key: string, value: T): void {
+export function saveJson<T>(key: string, value: T): boolean {
   try {
     localStorage.setItem(key, JSON.stringify(value))
+    failedWrites.delete(key)
+    if (writeIssue && failedWrites.size === 0) report(null)
+    return true
   } catch {
-    // Silent failure on localStorage errors
+    failedWrites.add(key)
+    report('Changes are only in memory: device storage is full or unavailable. Export your run before closing this app.', true)
+    return false
   }
 }
 
-// Event Log Helper
-export type RallyEventLog = {
-  id: string
-  atMs: number
-  type: 'session-armed' | 'session-started' | 'session-ended' | 
-         'odo-adjusted' | 'tc-captured' | 'sftc-captured' | 'gps-stationary-on' | 'gps-stationary-off'
-  message: string
-  odoKm?: number | null
+export function archiveSession(session: RallySession): boolean {
+  if (session.status === 'idle') return true
+  const archives = loadJson<RallySession[]>(ARCHIVE_KEY, [])
+  const id = session.id ?? `${session.startMs}`
+  return saveJson(ARCHIVE_KEY, [...archives.filter(s => (s.id ?? `${s.startMs}`) !== id), session])
 }
 
-const MAX_EVENT_LOGS = 500
+export type RallyBackup = { version: 1; settings: RallySettings; session: RallySession; archives: RallySession[] }
+export function parseBackup(text: string): RallyBackup {
+  const data = JSON.parse(text)
+  if (data?.version !== 1 || !isSettings(data.settings) || !isSession(data.session) || !Array.isArray(data.archives) || !data.archives.every(isSession)) {
+    throw new Error('This file is not a valid TSD Rally backup.')
+  }
+  return data
+}
 
-export function appendRallyEvent(events: RallyEventLog[] | undefined, event: RallyEventLog): RallyEventLog[] {
-  const next = [...(events ?? []), event]
-  return next.length > MAX_EVENT_LOGS ? next.slice(next.length - MAX_EVENT_LOGS) : next
+export function downloadText(name: string, text: string, type = 'application/json') {
+  const url = URL.createObjectURL(new Blob([text], { type }))
+  const a = document.createElement('a'); a.href = url; a.download = name; a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }

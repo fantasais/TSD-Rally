@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict'
+import { dedupeAndAnnotate, parseDurationText } from '../src/lib/chartImport.ts'
+import { boundedJob } from '../src/lib/asyncJob.ts'
+const row = { fromKm: 0, toKm: 5, mode: 'speed' as const, speedKph: 30, durationSeconds: 0, confidence: 'high' as const, note: '' }
+assert.equal(dedupeAndAnnotate([row, { ...row }]).length, 1)
+const conflict = dedupeAndAnnotate([row, { ...row, speedKph: 60 }])
+assert.equal(conflict.length, 2)
+assert.equal(conflict[0].confidence, 'low')
+assert.match(conflict[1].note, /Conflicting/)
+assert.equal(dedupeAndAnnotate([row, { ...row, mode: 'time', durationSeconds: 60 }]).length, 2)
+assert.equal(parseDurationText('1.5 MINUTES'), 90)
+assert.equal(parseDurationText('1,5 MIN'), 90)
+assert.equal(parseDurationText('1 MINUTE 30 SECONDS'), 90)
+assert.equal(parseDurationText('01:30'), 90)
+assert.equal(parseDurationText('00:05'), 5)
+assert.equal(parseDurationText('90 SECONDS'), 90)
+assert.equal(parseDurationText('1:75'), null)
+assert.equal(parseDurationText('-1 MIN'), null)
+assert.equal(parseDurationText('0 MIN 99 SEC'), null)
+const controller = new AbortController()
+const job = boundedJob(new Promise<never>(() => {}), controller.signal, 5000, 'timed out')
+controller.abort()
+await assert.rejects(job, { name: 'AbortError' })
+await assert.rejects(boundedJob(new Promise<never>(() => {}), new AbortController().signal, 5, 'timed out'), /timed out/)
+assert.equal(await boundedJob(Promise.resolve(42), new AbortController().signal, 100, 'timed out'), 42)
+console.log('Conflicting chart preservation, duration parsing and cancellation/timeout: PASS')

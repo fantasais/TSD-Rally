@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { RallyEventLog, RallySession, RallySettings, SpeedSector, SftcLog, TcLog } from './types'
+import type { GpsState, RallyEventLog, RallySession, RallySettings, SpeedSector, SftcLog, TcLog } from './types'
 import { useGpsOdometer } from './hooks/useGpsOdometer'
 import { useWakeLock } from './hooks/useWakeLock'
+import { useStoredState } from './hooks/useStoredState'
 import {
   deviationSeconds,
   effectiveSpeedKph,
@@ -18,7 +19,11 @@ import {
   validateSectorWarnings,
   zoneBasis
 } from './lib/tsd'
-import { loadJson, saveJson } from './lib/storage'
+import { ARCHIVE_KEY, GPS_KEY, archiveSession, loadJson, saveJson } from './lib/storage'
+import { finishSession, restoreSession, runIsActive, sessionResult, startSession, tcOdoAdjustment } from './lib/session'
+import { gpsQuality } from './lib/gps'
+import SessionTools, { StorageStatus } from './SessionTools'
+import OfflineStatus from './OfflineStatus'
 import { appendRallyEvent, makeRallyEvent } from './lib/audit'
 import SpeedChartImporter from './SpeedChartImporter'
 import InstallAppButton from './InstallAppButton'
@@ -141,23 +146,24 @@ const DEFAULT_SESSION: RallySession = {
 
 function App() {
   const [screen, setScreen] = useState<Screen>('setup')
-  const [settings, setSettings] = useState<RallySettings>(() => loadJson(SETTINGS_KEY, DEFAULT_SETTINGS))
-  const [session, setSession] = useState<RallySession>(() => loadJson(SESSION_KEY, DEFAULT_SESSION))
+  const [settings, setSettings] = useStoredState<RallySettings>(SETTINGS_KEY, () => loadJson(SETTINGS_KEY, DEFAULT_SETTINGS))
+  const [session, setSession] = useStoredState<RallySession>(SESSION_KEY, () => restoreSession(loadJson(SESSION_KEY, DEFAULT_SESSION), settings, loadJson<Partial<GpsState>>(GPS_KEY, {}).rawDistanceKm ?? 0))
   const [nowMs, setNowMs] = useState(Date.now())
-  const { gps, startGps, estimateRawDistanceAtMs } = useGpsOdometer()
+  const { gps, startGps, stopGps, retryGps, clearDistanceWarning, estimateRawDistanceAtMs } = useGpsOdometer()
+  const activeRun = runIsActive(session)
+  const runSettings = session.settingsSnapshot ?? settings
+  const quality = gpsQuality(gps, nowMs)
   const wake = useWakeLock(session.status === 'armed' || session.status === 'running')
   const previousStationaryRef = useRef(gps.isStationary)
 
-  const sortedSectors = useMemo(() => sortSectors(settings.sectors), [settings.sectors])
-  const sectorErrors = useMemo(() => validateSectors(sortedSectors), [sortedSectors])
-  const sectorWarnings = useMemo(() => validateSectorWarnings(sortedSectors), [sortedSectors])
-
-  useEffect(() => saveJson(SETTINGS_KEY, settings), [settings])
-  useEffect(() => saveJson(SESSION_KEY, session), [session])
+  const sortedSectors = useMemo(() => sortSectors(runSettings.sectors), [runSettings.sectors])
+  const sectorErrors = useMemo(() => validateSectors(settings.sectors), [settings.sectors])
+  const sectorWarnings = useMemo(() => validateSectorWarnings(settings.sectors), [settings.sectors])
 
   useEffect(() => {
-    startGps()
-  }, [startGps])
+    if (session.status === 'stopped') stopGps()
+    else startGps()
+  }, [startGps, stopGps, session.status])
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 100)
@@ -171,7 +177,7 @@ function App() {
             ...current,
             status: 'running',
             stopMs: null,
-            rawBaselineKm: gps.rawDistanceKm,
+            rawBaselineKm: estimateRawDistanceAtMs(current.startMs!)?.rawDistanceKm ?? gps.rawDistanceKm,
             manualOffsetKm: 0,
             timingAnchorDistanceKm: 0,
             timingAnchorIdealElapsedSeconds: 0,
@@ -206,18 +212,8 @@ function App() {
   }, [gps.isStationary, session.status])
 
   const measuredKm = Math.max(0, gps.rawDistanceKm - session.rawBaselineKm)
-  const rallyDistanceKm = Math.max(0, measuredKm * settings.calibrationFactor + session.manualOffsetKm)
-  const elapsedEndMs = session.status === 'stopped' ? (session.stopMs ?? nowMs) : nowMs
-  const actualElapsedSeconds = session.startMs !== null && (session.status === 'running' || session.status === 'stopped')
-    ? Math.max(0, (elapsedEndMs - session.startMs) / 1000)
-    : 0
-  const idealElapsedSeconds = idealElapsedSecondsFromAnchor(
-    rallyDistanceKm,
-    sortedSectors,
-    session.timingAnchorDistanceKm,
-    session.timingAnchorIdealElapsedSeconds
-  )
-  const deltaSeconds = deviationSeconds(actualElapsedSeconds, idealElapsedSeconds)
+  const result = sessionResult(session, gps.rawDistanceKm, settings, nowMs)
+  const { distanceKm: rallyDistanceKm, actualElapsedSeconds, idealElapsedSeconds, deltaSeconds } = result
   const currentSegment = segmentAtDistance(rallyDistanceKm, sortedSectors)
   const targetSpeed = currentSegment ? effectiveSpeedKph(currentSegment) : 0
   const nextChange = nextSpeedChange(rallyDistanceKm, sortedSectors)
@@ -227,23 +223,19 @@ function App() {
   const sftcLogs = session.sftcLogs ?? []
   const eventLogs = session.eventLogs ?? []
 
-  const newRunSession = (status: RallySession['status'], startMs: number, initialEvent: RallyEventLog): RallySession => ({
-    status,
-    startMs,
-    stopMs: null,
-    rawBaselineKm: gps.rawDistanceKm,
-    manualOffsetKm: 0,
-    timingAnchorDistanceKm: 0,
-    timingAnchorIdealElapsedSeconds: 0,
-    tcCount: 0,
-    tcLogs: [],
-    sftcLogs: [],
-    pendingRestartTcId: null,
-    pendingSftcId: null,
-    eventLogs: [initialEvent]
-  })
+  const newRunSession = (status: 'armed' | 'running', startMs: number, event: RallyEventLog) =>
+    startSession(session, status, startMs, gps.rawDistanceKm, { ...settings, startDateTime: localDateTimeValue(new Date(startMs)) }, event)
+
+  const mayStart = () => {
+    if (session.status !== 'idle') {
+      alert('End and archive the current run with RESET RUN / NEW SESSION before starting another.')
+      return false
+    }
+    return true
+  }
 
   const arm = () => {
+    if (!mayStart()) return
     if (sectorErrors.length) {
       alert(sectorErrors[0])
       setScreen('setup')
@@ -254,11 +246,13 @@ function App() {
       alert('Set a valid official start date and time.')
       return
     }
+    clearDistanceWarning()
     setSession(newRunSession('armed', startMs, makeRallyEvent('session-armed', 'START ARMED', 0)))
     setScreen('rally')
   }
 
   const startNow = () => {
+    if (!mayStart()) return
     if (sectorErrors.length) {
       alert(sectorErrors[0])
       setScreen('setup')
@@ -266,12 +260,15 @@ function App() {
     }
     const startMs = Date.now()
     setSettings((current) => ({ ...current, startDateTime: localDateTimeValue(new Date(startMs)) }))
+    clearDistanceWarning()
     setSession(newRunSession('running', startMs, makeRallyEvent('session-started', 'RALLY STARTED', 0, startMs)))
     setScreen('rally')
   }
 
   const resetRun = () => {
-    if (!confirm('Reset the current rally session? Speed chart, scratch time and calibration will be kept.')) return
+    if (!confirm('Archive this run and reset? Speed chart, scratch time and calibration will be kept.')) return
+    const archived = session.status === 'idle' ? session : finishSession(session, gps.rawDistanceKm, settings, Date.now())
+    if (!archiveSession(archived)) { alert('Could not save this run. Export a backup before resetting.'); return }
     setSession(DEFAULT_SESSION)
   }
 
@@ -279,10 +276,9 @@ function App() {
     if (session.status !== 'running') return
     if (!confirm('End this rally session and freeze the session log?')) return
     const stopMs = Date.now()
+    stopGps()
     setSession((current) => ({
-      ...current,
-      status: 'stopped',
-      stopMs,
+      ...finishSession(current, gps.rawDistanceKm, settings, stopMs),
       pendingRestartTcId: null,
       pendingSftcId: null,
       eventLogs: appendRallyEvent(current.eventLogs, makeRallyEvent('session-ended', 'SESSION ENDED', rallyDistanceKm, stopMs))
@@ -306,7 +302,8 @@ function App() {
     if (value === null) return
     const desiredKm = Number(value)
     if (!Number.isFinite(desiredKm) || desiredKm < 0) return
-    const rawCorrectedKm = measuredKm * settings.calibrationFactor
+    const rawCorrectedKm = measuredKm * runSettings.calibrationFactor
+    clearDistanceWarning()
     setSession((current) => ({
       ...current,
       manualOffsetKm: desiredKm - rawCorrectedKm,
@@ -326,7 +323,7 @@ function App() {
       session.timingAnchorIdealElapsedSeconds
     )
     const hitDeviationSeconds = deviationSeconds(hitElapsedSeconds, hitIdealElapsedSeconds)
-    const point = gps.lastAcceptedPoint
+    const point = gps.lastObservedPoint
 
     const log: TcLog = {
       id: crypto.randomUUID(),
@@ -336,7 +333,7 @@ function App() {
       deviationSeconds: hitDeviationSeconds,
       actualElapsedSeconds: hitElapsedSeconds,
       idealElapsedSeconds: hitIdealElapsedSeconds,
-      scratchSeconds: settings.scratchSeconds,
+      scratchSeconds: runSettings.scratchSeconds,
       gpsAccuracyM: gps.accuracyM,
       lat: point?.lat ?? null,
       lon: point?.lon ?? null,
@@ -345,7 +342,7 @@ function App() {
       previousAnchorDistanceKm: session.timingAnchorDistanceKm,
       previousAnchorIdealElapsedSeconds: session.timingAnchorIdealElapsedSeconds,
       capturedRawDistanceKm: gps.rawDistanceKm,
-      calibrationFactorAtHit: settings.calibrationFactor,
+      calibrationFactorAtHit: runSettings.calibrationFactor,
       officialHitMs: null,
       officialOdoKm: null,
       officialRawDistanceKm: null,
@@ -361,7 +358,7 @@ function App() {
     setSession((current) => ({
       ...current,
       timingAnchorDistanceKm: rallyDistanceKm,
-      timingAnchorIdealElapsedSeconds: hitElapsedSeconds + settings.scratchSeconds,
+      timingAnchorIdealElapsedSeconds: hitElapsedSeconds + runSettings.scratchSeconds,
       tcCount: (current.tcLogs?.length ?? current.tcCount) + 1,
       tcLogs: [...(current.tcLogs ?? []), log],
       pendingRestartTcId: log.id,
@@ -389,7 +386,7 @@ function App() {
 
     if (!officialEstimate || capturedRawDistanceKm === null) return null
 
-    const calibrationAtHit = tc.calibrationFactorAtHit ?? settings.calibrationFactor
+    const calibrationAtHit = tc.calibrationFactorAtHit ?? runSettings.calibrationFactor
     const odoKm = Math.max(
       0,
       tc.odoKm + (officialEstimate.rawDistanceKm - capturedRawDistanceKm) * calibrationAtHit
@@ -404,7 +401,7 @@ function App() {
     correctedOdoKm: number,
     odoSource: 'gps-auto' | 'manual'
   ) => {
-    if (session.startMs === null) return
+    if (session.startMs === null || session.status === 'stopped') return
 
     const tcIndex = tcLogs.findIndex((log) => log.id === tcId)
     if (tcIndex < 0) return
@@ -434,6 +431,7 @@ function App() {
     const officialDeviationSeconds = deviationSeconds(officialActualElapsedSeconds, officialIdealElapsedSeconds)
     const isLatestTc = tcIndex === tcLogs.length - 1
     const effectiveOdoSource: 'gps-auto' | 'manual' = odoSource === 'gps-auto' && autoSuggestion ? 'gps-auto' : 'manual'
+    const odoAdjustment = tcOdoAdjustment(tc, correctedOdoKm, autoSuggestion?.odoKm ?? null, effectiveOdoSource)
     const correctionEvent = makeRallyEvent(
       'tc-corrected',
       `TC ${String(tc.number).padStart(2, '0')} CORRECTED · ${effectiveOdoSource === 'gps-auto' ? 'GPS AUTO ODO' : 'MANUAL ODO'}`,
@@ -454,7 +452,8 @@ function App() {
             correctionGpsAccuracyM: autoSuggestion?.estimate.accuracyM ?? null,
             correctionLat: autoSuggestion?.estimate.lat ?? null,
             correctionLon: autoSuggestion?.estimate.lon ?? null,
-            odoCorrectionSource: effectiveOdoSource
+            odoCorrectionSource: effectiveOdoSource,
+            liveOdoAdjustmentKm: isLatestTc ? odoAdjustment.adjustment : log.liveOdoAdjustmentKm
           }
         : log)
 
@@ -467,6 +466,7 @@ function App() {
       return {
         ...current,
         tcLogs: nextLogs,
+        manualOffsetKm: current.manualOffsetKm + odoAdjustment.offsetDelta,
         timingAnchorDistanceKm: correctedOdoKm,
         timingAnchorIdealElapsedSeconds: liveAnchorIdealElapsedSeconds,
         eventLogs: appendRallyEvent(current.eventLogs, correctionEvent)
@@ -528,7 +528,7 @@ function App() {
       session.timingAnchorIdealElapsedSeconds
     )
     const hitDeviationSeconds = deviationSeconds(hitElapsedSeconds, hitIdealElapsedSeconds)
-    const point = gps.lastAcceptedPoint
+    const point = gps.lastObservedPoint
     const cardTimeMs = Math.floor((session.startMs + hitIdealElapsedSeconds * 1000) / 1000) * 1000
 
     const log: SftcLog = {
@@ -566,13 +566,13 @@ function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <div className="eyebrow">TSD RALLY V0.5</div>
+          <div className="eyebrow">TSD RALLY V1.1.1</div>
           <div className="brand">RALLY COMPUTER</div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <InstallAppButton />
-          <div className={`gps-pill ${gps.accuracyM !== null && gps.accuracyM <= 15 ? 'good' : gps.accuracyM !== null && gps.accuracyM <= 30 ? 'fair' : 'poor'}`}>
-            GPS {gps.enabled ? (gps.accuracyM === null ? '…' : `${Math.round(gps.accuracyM)}m`) : 'OFF'}
+          <div className={`gps-pill ${quality === 'LIVE' ? 'good' : 'poor'}`}>
+            GPS {quality}{quality === 'LIVE' && gps.accuracyM !== null ? ` ${Math.round(gps.accuracyM)}m` : ''}
           </div>
         </div>
       </header>
@@ -583,9 +583,21 @@ function App() {
         <button className={screen === 'controls' ? 'active' : ''} onClick={() => setScreen('controls')}>CONTROLS</button>
       </nav>
 
+      <StorageStatus />
+      <OfflineStatus active={activeRun} />
+      {session.status !== 'stopped' && quality !== 'LIVE' && <div className="warning-box" role="status">
+        GPS {quality.toLowerCase()}. Distance and timing may be incomplete. <button className="small-button" onClick={retryGps}>RETRY GPS</button>
+      </div>}
+      {gps.distanceUncertain && session.status === 'running' && <div className="warning-box" role="alert">
+        GPS tracking was interrupted. Distance during the gap was not measured. Use SET ODO at a trusted roadbook distance.
+      </div>}
+      {screen === 'setup' && session.status !== 'idle' && <div className="warning-box">
+        {activeRun ? 'This run keeps its original chart and calibration. Setup edits apply to the next run.' : 'Completed results are frozen. Archive this run with NEW SESSION before starting another.'}
+      </div>}
       {screen === 'setup' && (
         <SetupScreen
           settings={settings}
+          startDisabled={session.status !== 'idle'}
           setSettings={setSettings}
           errors={sectorErrors}
           warnings={sectorWarnings}
@@ -609,8 +621,8 @@ function App() {
           nextChange={nextChange}
           actualElapsedSeconds={actualElapsedSeconds}
           idealElapsedSeconds={idealElapsedSeconds}
-          gpsSpeedKph={gps.speedKph}
-          gpsEnabled={gps.enabled}
+          gpsSpeedKph={quality === 'LIVE' ? gps.speedKph : null}
+          gpsEnabled={quality === 'LIVE'}
           gpsError={gps.error}
           wakeHeld={wake.held}
           wakeSupported={wake.supported}
@@ -635,6 +647,7 @@ function App() {
 
       {screen === 'controls' && (
         <ControlsScreen
+          readOnly={session.status === 'stopped'}
           tcLogs={tcLogs}
           sftcLogs={sftcLogs}
           estimateTcOdo={estimateTcOdoFromOfficialTime}
@@ -642,12 +655,25 @@ function App() {
         />
       )}
 
+      {screen !== 'rally' && <SessionTools session={session} result={result} settings={settings} onRestore={(nextSettings, restored, archives) => {
+        if (runIsActive(session)) return
+        if (!archiveSession(session)) { alert('Could not archive the current run. Export a backup first.'); return }
+        const existing = loadJson<RallySession[]>(ARCHIVE_KEY, [])
+        const merged = new Map([...existing, ...archives].map(run => [run.id ?? String(run.startMs), run]))
+        if (!saveJson(ARCHIVE_KEY, [...merged.values()])) { alert('Could not restore the archive.'); return }
+        const closed = restored.status === 'idle' ? restored : finishSession(restored,
+          restored.rawBaselineKm + Math.max(0, (restored.finalResult?.distanceKm ?? 0) - restored.manualOffsetKm) / (restored.settingsSnapshot ?? nextSettings).calibrationFactor,
+          nextSettings, restored.stopMs ?? Date.now())
+        setSettings(nextSettings)
+        setSession(closed)
+      }} />}
       <footer className={`footer-note ${screen === 'rally' ? 'rally-footer' : ''}`}>Roadbook distance is the master reference. Correct the odometer whenever you have a trusted distance.</footer>
     </div>
   )
 }
 
 type SetupProps = {
+  startDisabled: boolean
   settings: RallySettings
   setSettings: React.Dispatch<React.SetStateAction<RallySettings>>
   errors: string[]
@@ -657,7 +683,7 @@ type SetupProps = {
   startNow: () => void
 }
 
-function SetupScreen({ settings, setSettings, errors, warnings, gpsError, arm, startNow }: SetupProps) {
+function SetupScreen({ startDisabled, settings, setSettings, errors, warnings, gpsError, arm, startNow }: SetupProps) {
   const [officialKm, setOfficialKm] = useState('5.000')
   const [measuredKm, setMeasuredKm] = useState('5.000')
 
@@ -824,7 +850,7 @@ function SetupScreen({ settings, setSettings, errors, warnings, gpsError, arm, s
   const calculateCalibration = () => {
     const official = Number(officialKm)
     const measured = Number(measuredKm)
-    if (!(official > 0) || !(measured > 0)) return
+    if (!Number.isFinite(official) || !Number.isFinite(measured) || !(official > 0) || !(measured > 0)) return
     setSettings((current) => ({ ...current, calibrationFactor: official / measured }))
   }
 
@@ -840,8 +866,8 @@ function SetupScreen({ settings, setSettings, errors, warnings, gpsError, arm, s
           <input type="datetime-local" step="1" value={settings.startDateTime} onChange={(e) => setSettings((s) => ({ ...s, startDateTime: e.target.value }))} />
         </label>
         <div className="launch-row">
-          <button className="primary-button" onClick={arm}>ARM START</button>
-          <button className="secondary-button" onClick={startNow}>START NOW</button>
+          <button className="primary-button" disabled={startDisabled} onClick={arm}>ARM START</button>
+          <button className="secondary-button" disabled={startDisabled} onClick={startNow}>START NOW</button>
         </div>
       </section>
 
@@ -849,7 +875,7 @@ function SetupScreen({ settings, setSettings, errors, warnings, gpsError, arm, s
         <div className="section-head">
           <h2>SPEED CHART</h2>
         </div>
-        <p className="section-copy">Import a photo or PDF first. Review only highlighted corrections, or enter SPEED, TIME or DZ/FZ rows manually.</p>
+        <p className="section-copy">Import a photo or PDF first. Verify the imported chart against the original, or enter SPEED, TIME or DZ/FZ rows manually.</p>
 
         <SpeedChartImporter
           onLoad={(sectors) => setSettings((current) => ({ ...current, sectors }))}
@@ -1232,6 +1258,7 @@ function RallyScreen(props: RallyScreenProps) {
 }
 
 type ControlsScreenProps = {
+  readOnly: boolean
   tcLogs: TcLog[]
   sftcLogs: SftcLog[]
   estimateTcOdo: (tcId: string, officialClockValue: string) => { odoKm: number } | null
@@ -1243,7 +1270,7 @@ type ControlsScreenProps = {
   ) => void
 }
 
-function ControlsScreen({ tcLogs, sftcLogs, estimateTcOdo, updateTcCorrection }: ControlsScreenProps) {
+function ControlsScreen({ readOnly, tcLogs, sftcLogs, estimateTcOdo, updateTcCorrection }: ControlsScreenProps) {
   const latestTcId = tcLogs.length ? tcLogs[tcLogs.length - 1].id : null
 
   return (
@@ -1251,7 +1278,7 @@ function ControlsScreen({ tcLogs, sftcLogs, estimateTcOdo, updateTcCorrection }:
       <section className="panel">
         <div className="eyebrow">CONTROL RECORD</div>
         <h1>TIME CONTROLS</h1>
-        <p className="section-copy controls-intro">Enter marshal time as HHMMSS or HH:MM:SS. ODO auto-recalculates from GPS and remains editable.</p>
+        <p className="section-copy controls-intro">{readOnly ? 'Completed controls are read-only. Export a backup to keep the full record.' : 'Enter marshal time as HHMMSS or HH:MM:SS. Manual ODO correction on the latest TC also aligns the live odometer; automatic time correction preserves live distance.'}</p>
 
         {tcLogs.length === 0 ? (
           <p className="empty-log">No TCs recorded yet.</p>
@@ -1261,6 +1288,7 @@ function ControlsScreen({ tcLogs, sftcLogs, estimateTcOdo, updateTcCorrection }:
               key={log.id}
               log={log}
               isLatest={log.id === latestTcId}
+              readOnly={readOnly}
               estimateTcOdo={estimateTcOdo}
               onApply={updateTcCorrection}
             />
@@ -1286,6 +1314,7 @@ function ControlsScreen({ tcLogs, sftcLogs, estimateTcOdo, updateTcCorrection }:
 }
 
 type TcCorrectionCardProps = {
+  readOnly: boolean
   log: TcLog
   isLatest: boolean
   estimateTcOdo: (tcId: string, officialClockValue: string) => { odoKm: number } | null
@@ -1297,13 +1326,13 @@ type TcCorrectionCardProps = {
   ) => void
 }
 
-function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectionCardProps) {
+function TcCorrectionCard({ readOnly, log, isLatest, estimateTcOdo, onApply }: TcCorrectionCardProps) {
   const [time, setTime] = useState(timeInputValue(effectiveTcHitMs(log)))
   const [odo, setOdo] = useState((log.officialOdoKm ?? log.odoKm).toFixed(3))
   const [odoSource, setOdoSource] = useState<'gps-auto' | 'manual'>(
     log.odoCorrectionSource === 'manual' ? 'manual' : 'gps-auto'
   )
-  const [autoOdoAvailable, setAutoOdoAvailable] = useState(true)
+  const [autoOdoAvailable, setAutoOdoAvailable] = useState(false)
   const hasOfficialCorrection = log.officialHitMs !== null && log.officialHitMs !== undefined &&
     log.officialOdoKm !== null && log.officialOdoKm !== undefined
   const effectiveDeviation = effectiveTcDeviationSeconds(log)
@@ -1312,7 +1341,7 @@ function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectio
     setTime(timeInputValue(effectiveTcHitMs(log)))
     setOdo((log.officialOdoKm ?? log.odoKm).toFixed(3))
     setOdoSource(log.odoCorrectionSource === 'manual' ? 'manual' : 'gps-auto')
-    setAutoOdoAvailable(true)
+    setAutoOdoAvailable(Boolean(estimateTcOdo(log.id, timeInputValue(effectiveTcHitMs(log)))))
   }, [log.hitMs, log.odoKm, log.officialHitMs, log.officialOdoKm, log.odoCorrectionSource])
 
   const updateTimeAndAutoOdo = (nextTime: string) => {
@@ -1331,7 +1360,7 @@ function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectio
     <div className="tc-correction-card">
       <div className="tc-correction-head">
         <strong>TC {String(log.number).padStart(2, '0')}</strong>
-        <span>{isLatest ? 'LIVE ANCHOR' : 'HISTORY'}</span>
+        <span>{readOnly ? 'COMPLETED' : isLatest ? 'LIVE ANCHOR' : 'HISTORY'}</span>
       </div>
 
       <div className="tc-correction-meta">
@@ -1341,6 +1370,7 @@ function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectio
       <div className="tc-correction-fields">
         <label>TC TIME
           <input
+            disabled={readOnly}
             type="text"
             inputMode="numeric"
             autoComplete="off"
@@ -1357,6 +1387,7 @@ function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectio
         </label>
         <label>TC ODO km
           <input
+            disabled={readOnly}
             inputMode="decimal"
             type="number"
             step="0.001"
@@ -1381,7 +1412,7 @@ function TcCorrectionCard({ log, isLatest, estimateTcOdo, onApply }: TcCorrectio
         {!isLatest && <span>History edit only · live timing is anchored by the latest TC</span>}
         <span>Original capture retained</span>
       </div>
-      <button className="primary-button full-button" onClick={() => onApply(log.id, time, Number(odo), odoSource)}>
+      <button className="primary-button full-button" disabled={readOnly} onClick={() => onApply(log.id, time, Number(odo), odoSource)}>
         APPLY TC CORRECTION
       </button>
     </div>
